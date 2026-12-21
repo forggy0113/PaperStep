@@ -1417,3 +1417,97 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
                     state = reopened.state()
                     self.assertEqual((state['used'], state['pending'], state['errors'], reopened.records),
                                      (0, -1, {}, {}))
+
+    async def test_model_switch_isolates_failure_records_with_or_without_purge(self):
+        import httpx
+        from tests.test_check_api import reply
+
+        def handle(req):
+            self.calls.append(req)
+            result = next(self.results)
+            return result if isinstance(result, httpx.Response) else respond(req, result)
+
+        async with mocked(handle) as api:
+            for purged in (False, True):
+                with self.subTest(purged=purged):
+                    self.calls.clear()
+                    content = f'switch:{purged}'.encode()
+                    self.results = iter([httpx.Response(502), reply('not json'), httpx.Response(413), [evidence(1)]])
+                    reader = await self.reopen(api, model='old-model', content=content)
+                    await act(reader, 'consent', limit=10)
+                    first = await act(reader, 'next')
+                    self.assertEqual(first['errors'][-2]['code'], 'HTTP_502')
+                    second = await act(reader, 'retry', page=-2)
+                    self.assertEqual(second['errors'][-2]['code'], 'MODEL_JSON')
+                    third = await act(reader, 'retry', page=-2)
+                    self.assertEqual(third['errors'][-2]['code'], 'HTTP_413')
+                    self.assertEqual((third['attempts'][-2], third['used']), (3, 3))
+                    self.assertFalse(third['errors'][-2]['retryable'])
+                    old_records = {k: v.copy() for k, v in reader.records.items()}
+                    if purged:
+                        await act(reader, 'purge', confirm=True)
+
+                    switched = await self.reopen(api, model='new-model', content=content)
+                    view = switched.state()
+                    self.assertEqual((view['errors'], view['attempts'], view['pending'], view['used'], switched.records),
+                                     ({}, {}, -2, 3, {}))
+                    await act(switched, 'consent', limit=10)
+                    done = await act(switched, 'next')
+                    self.assertIn(1, done['evidence'])
+                    self.assertEqual((done['used'], len(self.calls)), (4, 4))
+
+                    reopened_old = await self.reopen(api, model='old-model', content=content)
+                    old_view = reopened_old.state()
+                    self.assertEqual(reopened_old.records, old_records)
+                    self.assertEqual((old_view['attempts'][-2], old_view['errors'][-2]['code'], old_view['used']),
+                                     (3, 'HTTP_413', 4))
+                    self.assertFalse(old_view['errors'][-2]['retryable'])
+
+    async def test_legacy_account_records_are_not_inherited_by_new_model(self):
+        from contextlib import closing
+        from hashlib import sha256
+        import sqlite3
+        from paperstep.cache import digest
+        from paperstep.issues import Issue, failure
+
+        content = b'legacy-paper'
+        path = self.folder / (sha256(content).hexdigest() + '.sqlite3')
+        leaf = digest([[0, [], []], [(1, digest(await Sample().pair(1)))]])
+        legacy_error = failure(Issue('HTTP_502', '閘道錯誤', '稍後重試'), '分析', attempts=3)
+        legacy_records = {leaf: [3, legacy_error], 'page:1': [3, legacy_error]}
+        data = json.dumps([4, legacy_records], ensure_ascii=False)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute('CREATE TABLE account (id INTEGER PRIMARY KEY, owner TEXT, data TEXT, checksum TEXT)')
+            db.execute('CREATE TABLE results (variant TEXT, work TEXT, data TEXT, checksum TEXT, '
+                       'PRIMARY KEY (variant, work))')
+            db.execute('INSERT INTO account VALUES (1, ?, ?, ?)',
+                       ('legacy-owner', data, digest([path.stem, data])))
+
+        self.results = iter([[evidence(1)]])
+        async with mocked(self.handle) as api:
+            reader = await self.reopen(api, model='new-model', content=content)
+            view = reader.state()
+            self.assertFalse(view['cache_error'])
+            self.assertEqual((view['used'], view['errors'], view['attempts'], view['pending'], reader.records),
+                             (4, {}, {}, -2, {}))
+            await act(reader, 'consent', limit=10)
+            done = await act(reader, 'next')
+            self.assertIn(1, done['evidence'])
+            self.assertEqual((done['used'], len(self.calls)), (5, 1))
+
+    async def test_variants_damaged_storage_blocks_sending(self):
+        from contextlib import closing
+        import sqlite3
+        import httpx
+
+        async with mocked(lambda req: httpx.Response(502)) as api:
+            reader = await self.reopen(api, model='old-model', doc=Single())
+            await act(reader, 'consent', limit=5)
+            await act(reader, 'next')
+            path, = self.folder.glob('*.sqlite3')
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("UPDATE variants SET data='damaged'")
+            damaged = await self.reopen(api, model='old-model', doc=Single())
+            self.assertTrue(damaged.state()['cache_error'])
+            with self.assertRaises(ValueError):
+                await act(damaged, 'consent', limit=5)
