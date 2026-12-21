@@ -195,7 +195,8 @@ class LocalUI(unittest.IsolatedAsyncioTestCase):
                 result = (await browser.post('/next', json=args)).json()
                 self.assertEqual(result['errors']['-1']['code'], code)
                 self.assertIn('單頁', result['errors']['-1']['action'])
-                self.assertIn('不自動重送', result['errors']['-1']['action'])
+                self.assertEqual(result['page_retry'], -1 if code == 'MODEL_LENGTH' else None)
+                self.assertEqual('不自動重送' in result['errors']['-1']['action'], code == 'HTTP_413')
                 self.assertNotIn('private', str(result))
                 self.assertIsNone(result['overview'])
                 self.assertEqual((result['used'], result['pending'], result['paths']), (1, None, None))
@@ -511,7 +512,8 @@ class LocalUI(unittest.IsolatedAsyncioTestCase):
             browser.headers.update({'Origin': link.rstrip('/'), 'X-Reader': token})
             uploaded = await browser.post('/upload', content=pdf)
             self.assertEqual(uploaded.status_code, 200)
-            revision = (await self.consent(browser, uploaded.json(), limit=limit))['revision']
+            approved = await self.consent(browser, uploaded.json(), limit=limit)
+            revision = approved['revision']
             approval = dict(page=-2, revision=revision, allow=limit == 0)
             first = asyncio.create_task(browser.post('/next', json=approval))
             await asyncio.wait_for(started.wait(), 15)
@@ -521,6 +523,11 @@ class LocalUI(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(switched.status_code, 400)
                 duplicate = await browser.post('/next', json=approval)
                 self.assertEqual(duplicate.status_code, 400)
+                if limit:
+                    budget = dict(revision=approved['budget_revision'], limit=0)
+                    adjusted = (await browser.post('/budget', json=budget)).json()
+                    self.assertEqual((adjusted['used'], adjusted['limit'], adjusted['needs_allow']), (1, 0, True))
+                    self.assertEqual((await browser.post('/budget', json=budget)).status_code, 400)
                 done, _ = await asyncio.wait([state], timeout=1)
             finally:
                 release.set()
@@ -531,7 +538,7 @@ class LocalUI(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(recovered.json()['used'], 1)
             self.assertEqual(recovered.json()['pending'], -3)
             self.assertEqual(list(recovered.json()['evidence']), ['1'])
-            self.assertEqual(recovered.json()['limit'], limit or 1)
+            self.assertEqual(recovered.json()['limit'], 0 if limit else 1)
             self.assertEqual((await browser.post('/next', json=approval)).status_code, 400)
             self.assertEqual(len(requests), 1)
 

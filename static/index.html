@@ -19,8 +19,9 @@
     <p id="volume"></p><div id="localErrors" class="error"></div>
     <div id="capacity" class="hint"></div><p id="estimate"></p>
     <p id="destination"></p>
-    <label>本篇模型請求上限（次）<input id="limit" type="number" required min="0" max="10000" step="1" value="50" aria-describedby="cost"></label>
-    <p id="cost" class="hint">上限包含分析、建圖、預生成教學、重試與追問，不是金額上限。0 表示逐次詢問。失敗或逾時也可能計費。超過上限前會逐次詢問；暫停不撤回已送出的請求。</p>
+    <label><input id="unlimited" type="checkbox" autocomplete="off" aria-describedby="cost">無限制模式（不再詢問超額費用）</label>
+    <label>本篇模型請求上限（次）<input id="limit" type="number" required min="0" max="10000" step="1" value="100" aria-describedby="cost"></label>
+    <p id="cost" class="hint">上限包含分析、建圖、預生成教學、重試與追問，不是金額上限。0 表示逐次詢問。失敗或逾時也可能計費。逐頁、整合與建圖遇可重試錯誤會自動重試，每頁含首次最多 3 次，每組整合與建圖各最多 3 次，重試另計費。成功即繼續；整合三次失敗時僅在兩側原筆記與引文完整且容量足夠時改用備援，否則停止。除非開啟無限制模式，超過上限前會逐次詢問；暫停不撤回已送出的請求。</p>
     <p id="consent">你指定的服務會收到金鑰、模型名稱、每頁全文和整頁圖片（含純文字頁）。初次分析每次只送一頁，額度內會接續執行。分層整合只送文字。整合、建圖與教學會送出筆記、引文及相關原文、概覽或問題。每步教學會再傳所有相關頁的整頁圖片，一次產生雙程度與批判。追問會送出當次問題、步驟問題、相關頁全文、整頁圖與筆記，並從本篇最近四輪完整問答帶入同一概念（無概念時同一頁）的問答文字。可先預覽或清除對話。本機暫存 PDF、圖文與近期對話，換檔或正常結束服務時清除。請確認有權傳送，並自行負擔費用。</p>
     <p id="storage">本機保留未加密的頁筆記、引文、分組與整合、地圖、教學、來源對應、進度、用量與重試紀錄，可能含敏感原文。換檔或關閉不會刪除快取。不保存金鑰或外傳授權。</p>
     <button id="readCache" hidden>只讀本機成果，不外傳</button>
@@ -60,19 +61,25 @@
   </dialog>
   <section id="guide" aria-label="帶讀" tabindex="0">
     <div id="management">
-    <div id="status"><b id="progress" role="status"></b><button id="resume" hidden></button><button id="authorize" hidden>返回外傳確認</button><button id="replace">更換 PDF</button></div>
+    <div id="status"><b id="progress" role="status"></b><button id="resume" aria-describedby="retryCost" hidden></button><button id="authorize" hidden>返回外傳確認</button><button id="replace">更換 PDF</button></div>
     <div id="meter" hidden>
       <div id="timing" role="status"><b id="phase"></b><span id="eta"></span></div>
       <progress id="stage" aria-labelledby="timing" aria-describedby="progress" hidden></progress>
     </div>
+    <div class="row" id="liveBudget" hidden>
+      <label>本篇總上限（次）<input id="liveLimit" type="number" required min="0" max="10000" step="1"></label>
+      <button id="applyLimit" type="button">套用</button>
+      <button type="button" id="toggleUnlimited" aria-pressed="false">無限制模式</button>
+    </div>
+    <p class="hint" id="retryCost" hidden>繼續分析會自動重試可重試的逐頁、整合與建圖錯誤，每頁含首次最多 3 次，每組整合與建圖各最多 3 次，重試另計費。整合三次失敗可用完整原筆記與引文備援。</p>
     <p id="wholeError" class="error" role="alert" hidden></p>
     <details id="report"><summary>檢視逐頁結果與重試</summary>
       <p id="counts"></p><p id="workload" class="hint"></p>
-      <p class="hint">「嘗試」含首次與本機處理，最多 3 次。PDF 在本機讀取失敗不計入右上角額度。每次呼叫模型計 1 次，失敗或逾時也計入；實際費用依服務商而定。追問計入本篇額度。</p>
-      <p class="hint">重試逐頁分析只重送該頁圖文。重試整合只重送該對分組的整合資料，不重送圖片。每項各 1 次；逐頁分析或整合重試後，按「繼續分析」才接續。</p>
-      <p class="hint">重試單頁只重送該頁圖文（1 次）。成功才清除舊對話，更新受影響的整合（每層至多 1 次）、地圖（1 次）及教學（每個變動概念 1 次）。</p>
-      <p class="hint">重建地圖：只送合讀概覽、成功頁筆記與引文（1 次），不重做逐頁分析。成功後清除舊對話、只生成未命中的教學（含延伸選讀，不重複概念各 1 次）。</p>
-      <p class="hint">暫停時只重試所選項目，按「繼續分析」才接續。重試教學只送該步（1 次）。</p>
+      <p class="hint">每次呼叫模型計 1 次，含追問、失敗或逾時；本機讀取失敗不計次。實際費用依服務商而定。</p>
+      <p class="hint" id="analysisRetryHint" hidden>重試逐頁分析只重送該頁圖文。重試整合只重送該對分組的整合資料，不重送圖片。</p>
+      <p class="hint" id="pageRetryHint" hidden>重試單頁只重送該頁圖文（1 次）。成功才清除舊對話，更新受影響的整合、地圖（每項含首次最多 3 次）及教學（每個變動概念 1 次）。</p>
+      <p class="hint" id="resumeRetryHint" hidden>「重試並繼續分析」成功後接續未完成工作。逐頁、整合與建圖遇可重試錯誤會自動重試，每項含首次最多 3 次，重試另計費。選「只重試」只試 1 次，不接續。</p>
+      <p class="hint" id="mapRetryHint" hidden>重建地圖：只送合讀概覽、成功頁筆記與引文（含首次最多 3 次），不重做逐頁分析。成功後清除舊對話、只生成未命中的教學（含延伸選讀，不重複概念各 1 次）。</p>
       <button id="purgeResults">清除本篇快取</button>
       <div id="items"></div>
     </details>
@@ -80,6 +87,10 @@
     <div class="filters">
       <label>閱讀基礎<select id="level" aria-describedby="approach reason"><option value="basic">初學者</option><option value="advanced">已有基礎</option></select></label>
       <label>這次想懂<select id="goal" aria-describedby="reason"><option value="method">研究方法</option><option value="result">研究結果</option></select></label>
+      <nav aria-label="逐頁閱讀">
+        <button id="notePrev">上一頁</button><span id="notePage" role="status"></span><button id="noteNext">下一頁</button>
+      </nav>
+      <span id="noteState" class="hint" role="status"></span>
     </div>
     <article id="card" hidden>
       <section id="topic" hidden>
@@ -101,8 +112,7 @@
           <details id="exampleBox"><summary>用例子走一次 · 教學假設</summary>
             <p id="example"></p><h3>如果改一個條件？</h3><p id="change"></p><h3>類比的界線</h3><p id="analogy_limit"></p>
           </details>
-          <details id="evidenceBox"><summary>其他引文、推論與限制</summary>
-            <div id="evidence"></div>
+          <details id="evidenceBox"><summary>推論與限制</summary>
             <h3>合理推論 · 非作者結論</h3><p id="inference"></p><h3>證據的界線</h3><p id="limits"></p>
           </details>
           <div id="lessonReview"></div>
@@ -123,8 +133,9 @@
       <button id="closeQuestions">返回閱讀</button>
       <h2 id="askTitle">哪裡卡住？</h2>
       <p id="askContext"></p><p id="askUsage" role="status"></p>
-      <label for="question">先在本機預覽。確認送出才會傳送問題、目前概念、相關頁全文、整頁圖、筆記及所列問答。每次追問計入本篇額度 1 次，可能產生費用。請勿填入個資或金鑰。</label>
+      <label for="question">先在本機預覽。預設確認後傳送問題、目前概念、相關頁全文、整頁圖、筆記及所列問答。每次追問計入本篇額度 1 次，可能產生費用。請勿填入個資或金鑰。</label>
       <textarea id="question" rows="2" maxlength="1000" placeholder="例如：作者為什麼用這個方法？"></textarea>
+      <label><input id="textOnly" type="checkbox" autocomplete="off">精簡文字：只傳問題、本頁與問題指定頁的原文及頁序。不傳圖片、筆記或近期對話。</label>
       <p class="hint">本機只保留本篇最近四輪有完整引文的問答文字，同概念（無概念時同頁）可用來釐清問題。清除不影響教學、草稿或已送費用。</p>
       <div id="questionPreview" role="status"></div>
       <button id="ask">預覽追問</button><button id="clearChat">清除近期對話</button>

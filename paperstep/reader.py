@@ -16,7 +16,7 @@ from .conversation import Conversation
 from .issues import Issue, failure
 from .routes import build_routes, select_route
 from .teaching import (Answer, Citation, Claim, Evidence, Integration, OverviewCritique, Paths, Teaching, Visual, Whole,
-                       MAP, MERGE, PAGE, QA, RULES, TEACH, WHOLE)
+                       MAP, MERGE, PAGE, QA, RULES, TEACH, TEXT_QA, WHOLE)
 
 
 def connect(url, key, transport=None):
@@ -152,7 +152,18 @@ def parse(response, schema):
     except ValidationError as exc:
         error = exc.errors(include_input=False)[0]
         if error['type'] == 'json_invalid':
-            raise Issue('MODEL_JSON', 'JSON 無法解析', '請確認模型支援完整 JSON 且未夾帶說明') from None
+            # Never echo parser text: it may contain provider output or PDF excerpts.
+            message = 'JSON 無法解析'
+            match = re.fullmatch(r'Invalid JSON: (.+) at line ([0-9]+) column ([0-9]+)', error['msg'])
+            if match:
+                reason, line, column = match.groups()
+                labels = {'EOF while parsing': '內容未結束', 'trailing characters': '結尾有多餘內容',
+                          'invalid escape': '跳脫字元無效', 'control character': '含未跳脫的控制字元',
+                          'expected value': '缺少有效值', 'expected `,`': '缺少逗號或結尾符號',
+                          'trailing comma': '結尾多了逗號', 'key must be a string': '鍵名不是字串'}
+                label = next((v for k, v in labels.items() if reason.startswith(k)), '格式錯誤')
+                message += f'（{label}，第 {line} 行第 {column} 欄）'
+            raise Issue('MODEL_JSON', message, '請確認模型支援完整 JSON 且未夾帶說明；反覆失敗請先檢查服務設定或更換模型') from None
         if error['type'] == 'extra_forbidden':
             raise Issue('MODEL_FIELDS', '模型回傳額外欄位', '請確認模型遵循指定格式') from None
         key = error['loc'][0] if error['loc'] else None
@@ -178,7 +189,8 @@ class Reader:
 
     def __init__(self, doc, client, model, *, cache_dir=None, content=None):
         self.doc, self.client, self.model = doc, client, model
-        self.used, self.limit = 0, 50
+        self.used, self.limit, self.unlimited = 0, 100, False
+        self.budget_revision = secrets.token_urlsafe(18)
         self.estimate, self.consented = None, False
         self.checked_pages = self.text_chars = self.image_chars = 0
         self.local_errors = {}
@@ -326,11 +338,11 @@ class Reader:
             elif n in self.pairs or isinstance(self.prepared.get(n), tuple):
                 keys = (*self._analysis_keys(n), *keys)
         count, error = self._strictest_record(keys)
-        if (count >= 3 and not error and not lesson and n and self._pages(n)
-                and (n < 0 or n not in self.pairs)):
+        if count >= 3 and not error and not lesson and (n <= 0 or n not in self.pairs):
             # Purging a successful result never grants another request for the same input.
-            issue = Issue('PAGE_LIMIT', '相同頁面圖文已達三次上限', '請核對原頁', retryable=False)
-            error = failure(issue, '逐頁分析', page=n if n > 0 else None)
+            stage = '地圖' if not n else '整合' if n < 0 and not self._pages(n) else '逐頁分析'
+            issue = Issue('PAGE_LIMIT', '相同輸入已達三次上限', '請核對原頁', retryable=False)
+            error = failure(issue, stage, page=n if n > 0 else None)
         return count, error
 
     def _strictest_record(self, keys):
@@ -348,7 +360,7 @@ class Reader:
     def _next_attempt(self, n, lesson=False):
         current = (self.lesson_attempts if lesson else self.attempts).get(n, 0)
         prior, error = self._prior_record(n, lesson) if self.cache else (0, None)
-        if not lesson and n and self._pages(n) and (not error or n > 0 and isinstance(self.prepared.get(n), tuple)):
+        if not lesson and (not error or n > 0 and isinstance(self.prepared.get(n), tuple)):
             # Rebuilding a purged result and repairing its note spend the same page budget.
             current = max(current, prior)
         if current >= 3 or error and (current != prior or not error['retryable']):
@@ -394,6 +406,8 @@ class Reader:
             errors[n] = dict(error, step=n) if lesson else error
         if error or n in attempts or n in errors:
             attempts[n] = max(attempts.get(n, 1), count)
+        if not lesson and n in errors:
+            self._fallback(n)
 
     def _page_error(self, page, error):
         self.errors[page] = error
@@ -513,23 +527,31 @@ class Reader:
             self._restore_record(0)
 
     def _estimate_remaining(self):
+        retries = self.estimate['retries'] = {}
         if self.cache_error:
             self.estimate.update(remaining_min=0, remaining_max=0)
             return
+        for n, error in self.errors.items():
+            if (n <= 0 and error['retryable'] and self.attempts[n] < 3
+                    and error['code'] not in ('INTERRUPTED', 'HTTP_401', 'HTTP_403')):
+                retries[n] = 3 - self.attempts[n]
+        extra = sum(retries.values()) - len(retries)
         left = 0
         if self.paths:
             left = len(self.paths['steps']) - len(self.lesson_attempts)
-        elif self.estimate['pages'] and not self.errors.get(0) and self.PAPER not in self.errors:
-            # Groups are in child-first order. No automatic work can cross a failed dependency.
-            blocked = set()
+        elif self.estimate['pages']:
+            # Groups are in child-first order. Count the first retry, then only its remaining allowance.
+            blocked = self.errors.keys() - retries.keys()
             for key, group in self.groups.items():
-                if key in self.errors or blocked.intersection(group['children']):
+                if blocked.intersection(group['children']):
                     blocked.add(key)
-            left = sum(k not in self.attempts and k not in blocked for k in self.groups or [self.PAPER])
-            if not blocked and (not self.overview or (self.evidence and not self.overview['missing_core'])):
-                self.estimate.update(remaining_min=left + 2, remaining_max=left + 33)
+            left = sum((k not in self.attempts or k in retries) and k not in blocked
+                       for k in self.groups or [self.PAPER])
+            if (not any(k <= 0 for k in blocked) and
+                    (not self.overview or (self.evidence and not self.overview['missing_core']))):
+                self.estimate.update(remaining_min=left + 2, remaining_max=left + extra + 33)
                 return
-        self.estimate.update(remaining_min=left, remaining_max=left)
+        self.estimate.update(remaining_min=left, remaining_max=left + extra)
 
     def _target(self):
         return getattr(self.client, 'base_url', None), self.model
@@ -551,6 +573,15 @@ class Reader:
     async def act(self, intent, *, revision, **args):
         """Apply one explicit intent to this revision; never queue another paid action."""
         if self.purged:
+            raise ValueError
+        if intent == 'budget':
+            # One document-scoped revision for edits, independent of progress in an in-flight request.
+            if revision != self.budget_revision or self._busy not in (False, 'prepare', 'batch', 'next', 'retry', 'lesson'):
+                raise ValueError
+            self._authorize(False, billable=False)
+            self._set_budget(args)
+            return self._progress(check_capacity=True)
+        if args.get('budget_revision', self.budget_revision) != self.budget_revision:
             raise ValueError
         if intent == 'purge':
             if (args.get('confirm') is not True or not self.cache or
@@ -582,7 +613,7 @@ class Reader:
                 await self._preflight()
                 return self.state()
             if intent == 'consent':
-                self._consent(args.get('limit'))
+                self._consent(args)
                 return self.state()
             if not self.consented or self.destination != self._target():
                 raise ValueError
@@ -602,8 +633,11 @@ class Reader:
                 question = args.get('question')
                 if page not in self.evidence or not isinstance(question, str) or not 1 <= len(question.strip()) <= 1000:
                     raise ValueError
+                text_only = args.get('text_only', False)
+                if type(text_only) is not bool:
+                    raise ValueError
                 try:
-                    preview, content, ticket = self._question(page, step, question.strip())
+                    preview, content, ticket = self._question(page, step, question.strip(), text_only)
                 except Issue as exc:
                     return dict(error=failure(exc, '追問', page=page, step=step))
                 # Bind the exact context, not just a question string. No draft is retained in Reader.
@@ -615,12 +649,14 @@ class Reader:
                 self._authorize(allow)
                 answer = pair = None
                 try:
-                    error = await self._images(content, preview['pages'], 1)
+                    error = None if text_only else await self._images(content, preview['pages'], 1)
                     if error:
                         return dict(error=dict(error, stage='追問', step=step))
                     self.check_revision(revision)
                     self._charge(allow)
-                    data = await self._complete(QA, content, Answer)
+                    data = await self._complete(TEXT_QA if text_only else QA, content, Answer)
+                    if text_only and data.visuals:
+                        raise Issue('SOURCE_PAGE', '精簡文字追問未提供圖片，無法核對圖表解讀', '請核對原頁')
                     answer = self._checked(data, preview['pages']) if data.citations else None
                     if answer and not answer.get('omitted'):
                         if not self._supported(data, answer, preview):
@@ -629,7 +665,12 @@ class Reader:
                             pair = data.targets
                     result = dict(answer=answer)
                 except Exception as exc:
-                    result = dict(error=failure(exc, '追問', page=page, step=step))
+                    error = failure(exc, '追問', page=page, step=step)
+                    if error['code'] == 'HTTP_413':
+                        error['message'] = '服務拒絕過大的追問，已計 1 次，未自動重送'
+                        error['action'] = ('請減少指定頁數或檢查服務請求大小限制' if text_only else
+                                           '請選「精簡文字」，重新預覽並確認送出；新請求另計 1 次')
+                    result = dict(error=error)
                 if self.conversation.finish(ticket, answer, pair=pair):
                     self.revision = secrets.token_urlsafe(18)
                 else:
@@ -785,18 +826,28 @@ class Reader:
             reasons.append(f'輸入加輸出預留超過 {self.CONTEXT} tokens')
         return dict(tokens=tokens, reserve=reserve, request_bytes=size, reason='、'.join(reasons))
 
-    def _consent(self, limit):
-        if (self.cache_error or not self.estimate or not self.estimate['pages'] or self.destination != self._target()
-                or self.consented or type(limit) is not int or not 0 <= limit <= 10000):
+    def _set_budget(self, args):
+        limit = args.get('limit', self.limit)
+        unlimited = args.get('unlimited', self.unlimited)
+        if (type(limit) is not int or not 0 <= limit <= 10000 or type(unlimited) is not bool
+                or unlimited and not self.unlimited and args.get('confirm') is not True):
             raise ValueError
-        self.limit, self.consented = limit, True
+        self.limit, self.unlimited = limit, unlimited
+        self.budget_revision = secrets.token_urlsafe(18)
+
+    def _consent(self, args):
+        if (self.cache_error or not self.estimate or not self.estimate['pages'] or self.destination != self._target()
+                or self.consented or 'limit' not in args):
+            raise ValueError
+        self._set_budget(args)
+        self.consented = True
         if self.groups:
             self._restore_local_errors()
         self.revision = secrets.token_urlsafe(18)
 
     @property
     def _remaining(self):
-        return max(0, self.limit - self.used)
+        return float('inf') if self.unlimited else max(0, self.limit - self.used)
 
     @property
     def _needs_allow(self):
@@ -804,7 +855,7 @@ class Reader:
 
     def _budget(self):
         return dict(revision=self.revision, consented=self.consented, used=self.used, limit=self.limit,
-                    needs_allow=self._needs_allow)
+                    unlimited=self.unlimited, budget_revision=self.budget_revision, needs_allow=self._needs_allow)
 
     def _authorize(self, allow, *, billable=True):
         if self.cache_error or self.destination != self._target() or not self.consented or allow is not (billable and self._needs_allow):
@@ -885,10 +936,17 @@ class Reader:
     def state(self):
         if self.purged:
             return dict(purged=True, **self._budget())
-        # HTTP serializes after releasing the session lock. Never share live containers.
         if self.estimate:
             self._estimate_remaining()
-        return deepcopy(dict(**self._progress(check_capacity=True), generating=self.generating, cache_error=self.cache_error,
+        # Recommend a single /retry to an active browser loop; never enqueue a paid request here.
+        page_blocked = any(n <= 0 and (self.attempts[n] >= 3 or error['code'] in ('INTERRUPTED', 'HTTP_401', 'HTTP_403'))
+                           for n, error in self.errors.items())
+        page_retry = None
+        if self.consented and not page_blocked:
+            page_retry = next(iter(self.estimate['retries']), None)
+        # HTTP serializes after releasing the session lock. Never share live containers.
+        return deepcopy(dict(**self._progress(check_capacity=True), page_retry=page_retry, page_blocked=page_blocked,
+                             generating=self.generating, cache_error=self.cache_error,
                              estimate=self.estimate, evidence=self.evidence, overview=self.overview,
                              attempts=self.attempts, errors=self.errors, groups=self.groups, paths=self.paths,
                              map_revision=self.map_revision if self.paths else None,
@@ -1053,6 +1111,33 @@ class Reader:
         self._check_context(MERGE, context, 2048 + len(pages) * 4)
         return context
 
+    def _fallback(self, n):
+        group, error = self.groups.get(n), self.errors[n]
+        if not group or not group['level'] or self.attempts[n] != 3:
+            return
+        # Older ledgers collapse all third failures to retryable=False. Only known retryable causes qualify.
+        code = error['code']
+        if not (error['transient'] or code in ('SOURCE_PAGE', 'MODEL_JSON', 'MODEL_FIELDS', 'MODEL_EMPTY',
+                                              'MODEL_LENGTH', 'MODEL_STOP', 'MODEL_RESPONSE')):
+            return
+        try:
+            ctx = self._merge_context(group)
+        except Issue as exc:
+            self.errors[n] = failure(exc, '整合')
+            return
+        pages = group['pages']
+        if (ctx['note_gaps'] or len(ctx['notes']) != len(pages) or
+                any(not note['quotes'] or note.get('omitted') for note in ctx['notes'])):
+            self.errors[n] = dict(error, retryable=False, action='已達三次上限，兩側筆記或引文不完整，無法備援，請先修復缺證頁')
+            return
+        # No generated summary. Parent and map contexts already attach every original note and verified quote.
+        core = ('question', 'method', 'result')
+        sections = [section for child in ctx['groups'] for section in child.get('sections', [child])]
+        group['overview'] = dict(fallback=code, pages=pages, gaps=ctx['gaps'], note_gaps=[], visuals=[],
+                                 sections=sections, omitted=0,
+                                 missing_core=not all(any(s.get(k) for s in sections) for k in core))
+        del self.errors[n]
+
     async def _merge(self, n, group, allow):
         context = self._merge_context(group)
         children, layers = context['groups'], context['fragments']
@@ -1062,7 +1147,8 @@ class Reader:
             raise Issue('SOURCE_PAGE', '整合回覆頁序重複、遺漏或不符', '請核對分組與原頁')
         overview = self._overview(data.overview, layers)
         overview.update(gaps=context['gaps'], note_gaps=context['note_gaps'])
-        originals = [v for child in children for v in child['visuals']]
+        # _fallback flattens nested sections; only their unchanged, verified objects qualify.
+        originals = [v for child in children for section in child.get('sections', [child]) for v in section['visuals']]
         for visual in overview['visuals'].copy():
             if visual not in originals:
                 overview['visuals'].remove(visual)
@@ -1130,15 +1216,16 @@ class Reader:
 
     def _named_pages(self, question):
         numbers = r'\d{1,6}(?:\s*(?:[、,，和與及]|and)\s*(?:第\s*)?\d{1,6})*'
-        groups = re.findall(rf'第\s*({numbers})\s*頁|\b(?:pp?\.?\s*|pages?\s+)({numbers})', question, re.I)
+        english = rf'(?<![a-z\d_])(?:pp?\.?\s*|pages?\s+)({numbers})(?![a-z\d_])'
+        groups = re.findall(rf'第\s*({numbers})\s*頁|{english}', question, re.I)
         return [int(n) for zh, en in groups for n in re.findall(r'\d+', zh or en)]
     def _supported(self, data, answer, preview):
         """Validate the model's declared intent against only the approved input and checked evidence."""
         named = set(self._named_pages(preview['question']))
         targets = set(data.targets)
-        if data.intent == 'other':
-            return not targets and len(named) < 2
         cited = {ref['page'] for ref in answer['citations']}
+        if data.intent == 'other':
+            return not targets and len(named) < 2 and named <= cited
         if len(targets) != len(data.targets) or not named <= targets <= cited:
             return False
         if data.intent == 'same_page':
@@ -1147,8 +1234,15 @@ class Reader:
             history = preview['history']
             return bool(history) and data.targets == history[-1].get('pair')
         return data.intent == 'compare' and len(targets) >= 2 and (len(named) < 2 or targets == named)
-    def _question(self, page, step, question):
+    def _question(self, page, step, question, text_only):
         focus = self._step(step) if step is not None else None
+        named = self._named_pages(question)
+        if text_only:
+            if any(n not in self.evidence for n in named):
+                raise Issue('SOURCE_PAGE', '指定頁沒有可用證據，未送出', '請核對 PDF 頁序與筆記')
+            return self.conversation.plan(page=page, step=step, question=question, focus=None,
+                                          pages=list(dict.fromkeys([page, *named])), sources=self.sources,
+                                          sizes=self.sizes, capacity=self._capacity, explicit=named, text_only=True)
         # Local lexical retrieval: match English terms in text and Chinese bigrams in page notes.
         terms = set(re.findall(r'(?=([一-鿿]{2}))', question))
         terms.update(re.findall(r'[a-z0-9]+', question.lower()))
@@ -1157,7 +1251,7 @@ class Reader:
             haystack = (self.texts[n] + ' '.join(map(str, self.evidence[n].values()))).lower()
             return sum(term in haystack for term in terms)
 
-        explicit = [n for n in self._named_pages(question) if n in self.evidence]
+        explicit = [n for n in named if n in self.evidence]
         ranked = sorted(self.evidence, key=lambda n: (-score(n), n))  # Ignore model completion order on ties.
         related = focus['pages'] if focus else []
         # Six is a retrieval target, never a cutoff for explicit or merged concept pages.
@@ -1199,6 +1293,7 @@ class Reader:
         pages = step['pages']
         content, reason = self._lesson_input(step)
         self._authorize(allow, billable=not reason)
+        budget = self.budget_revision
         self.lesson_attempts[i] = self._next_attempt(i, lesson=True)
         try:
             if reason:
@@ -1208,6 +1303,13 @@ class Reader:
             if error:
                 self.lesson_errors[i] = dict(error, stage='教學', step=i)
                 self._record(i, lesson=True)
+                return
+            if budget != self.budget_revision and (allow or self._needs_allow):
+                # No request was sent. Discard the provisional attempt, not a prior failure.
+                if attempt:
+                    self.lesson_attempts[i] = attempt
+                else:
+                    self.lesson_attempts.pop(i)
                 return
             self._charge(allow, i, lesson=True)
             if self._needs_allow:
@@ -1295,9 +1397,12 @@ class Reader:
             raise ValueError
         items = [i for i in range(step, len(self.paths['steps']) + 1) if i not in self.lesson_attempts]
         stopped = False
+        budget = self.budget_revision
 
         async def send(i):
             nonlocal stopped
+            if budget != self.budget_revision and (allow or self._needs_allow):
+                stopped = True
             if not stopped:
                 await self._teach(i, allow=allow)
                 if _stop(self.lesson_errors.get(i)):
@@ -1316,7 +1421,10 @@ class Reader:
             raise ValueError
         self._authorize(allow, billable=retry is not None or progress['pending_billable'])
         if n:
+            budget = self.budget_revision
             repair = await self._prepare(n, retry=retry is not None)
+            if budget != self.budget_revision and (allow or self._needs_allow):
+                return
             if repair.get('approval') != approval:
                 raise ValueError
         self.revision = secrets.token_urlsafe(18)
@@ -1359,18 +1467,7 @@ class Reader:
                 self._remember(n, self.evidence[n])
             else:
                 await self._build_map(allow)
-            if group and n == next(reversed(self.groups)):
-                self.overview = group['overview']
             self.errors.pop(n, None)
-            # Rebuilt inputs can expose a previously failed merge or map only now.
-            if self.cache and n:
-                if self.overview and self.evidence:
-                    self._restore_record(0)
-                else:
-                    for parent, item in self.groups.items():
-                        if (item['children'] and parent not in self.attempts
-                                and all(self.groups[c]['overview'] for c in item['children'])):
-                            self._restore_record(parent)
         except Exception as exc:
             error = failure(exc, stage, page=n if n > 0 else None, attempts=self.attempts[n])
             if n < 0 and error['code'] == 'HTTP_413' and pairs:
@@ -1380,8 +1477,24 @@ class Reader:
                     cost = '兩組已是最小整合單位，重新分段需重估各組與整合層'
                 else:
                     cost = '單頁不可再分段，請檢查服務容量'
-                error['action'] += f'；{cost}，不自動重送'
+                error['action'] += f'；{cost}'
+                if not error['retryable']:
+                    error['action'] += '，不自動重送'
             self.errors[n] = error
         self._record(n)
+        # Keep the failure ledger intact; never save a fallback as a generated summary.
+        if n in self.errors:
+            self._fallback(n)
+        if n and n not in self.errors:
+            # Rebuilt inputs can expose a previously failed merge or map only now.
+            if self.cache and not self.overview:
+                for parent, item in self.groups.items():
+                    if (item['children'] and parent not in self.attempts
+                            and all(self.groups[c]['overview'] for c in item['children'])):
+                        self._restore_record(parent)
+            if self.groups:
+                self.overview = self.groups[next(reversed(self.groups))]['overview']
+            if self.cache and self.overview and self.evidence:
+                self._restore_record(0)
         if group and self.used > used and retry is None:
             self.timings.setdefault(group['level'], []).append(max(1e-3, time.monotonic() - start))

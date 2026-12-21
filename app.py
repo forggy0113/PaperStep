@@ -91,7 +91,7 @@ async def service(client, model, *, cache_dir=None):
         if path == '/purge' and reader and lock.locked() and reader.active_revision:
             # Revoke writes immediately. The in-flight action still owns the temporary PDF until it returns.
             return await reader.act('purge', **json.loads(body))
-        if path in ('/route', '/clear') and reader:
+        if path in ('/route', '/clear', '/budget') and reader:
             return await reader.act(path[1:], **json.loads(body))
         if path != '/state' and lock.locked():
             raise ValueError

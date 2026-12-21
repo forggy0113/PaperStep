@@ -225,13 +225,13 @@ def reload_while_pending(gate):
 wait('release["/upload"] !== undefined')
 check_bar('正在本機讀取 PDF')
 check_bar('估算中')
-def approve(limit=50):
+def approve(limit=100):
     wait('!document.querySelector("#budget").hidden && !document.querySelector("#approve").disabled')
-    assert js('''["純文字頁", "自行負擔費用", "追問", "3 / 3", "7–38", "https://unit.invalid", "mock", "容量未知", "快取命中 0", "本機暫存", "逐頁分析 3 次", "每次只送一頁", "純文字整合"].every(s => document.querySelector("#budget").innerText.includes(s))''')
+    assert js('''["純文字頁", "自行負擔費用", "追問", "3 / 3", "7–38", "每頁含首次最多 3 次", "重試另計費", "https://unit.invalid", "mock", "容量未知", "快取命中 0", "本機暫存", "逐頁分析 3 次", "每次只送一頁", "純文字整合"].every(s => document.querySelector("#budget").innerText.includes(s))''')
     click('#capacity summary')
     assert js('document.querySelector("#capacity").innerText.match(/輸出預留/g).length === 3')
-    assert js('document.querySelector("#limit").valueAsNumber') == 50
-    if limit != 50:
+    assert js('document.querySelector("#limit").valueAsNumber') == 100
+    if limit != 100:
         js(f'document.querySelector("#limit").value = {limit}')
     click('#approve')
 
@@ -239,6 +239,14 @@ js('release["/upload"]()')
 wait('!document.querySelector("#budget").hidden')
 assert js('''['敏感原文', '用量', '本機保留'].every(t => document.querySelector('#budget').innerText.includes(t))''')
 assert js('calls.join(",")') == '/upload,/preflight' and not sdk_calls.exists()
+assert js('!document.querySelector("#unlimited").checked')
+js('window.originalConfirm = confirm; window.confirm = msg => {window.warning = msg; return false;}')
+click('#unlimited')
+assert js('warning.includes("額外費用") && !document.querySelector("#unlimited").checked')
+js('window.confirm = () => true')
+click('#unlimited')
+assert js('document.querySelector("#unlimited").checked') and not sdk_calls.exists()
+js('window.confirm = originalConfirm')
 js('document.querySelector("#limit").value="-1"')
 click('#approve')
 assert js('calls.join(",")') == '/upload,/preflight' and not sdk_calls.exists()
@@ -306,10 +314,10 @@ actual, hit, busy = js('[calls.join(","), retryHit, document.querySelector("#ask
 assert actual == '/prepare2' and hit and busy and sdk_calls.stat().st_size == 5, (
     f'Paused prepare actual={actual!r}, hit={hit}, busy={busy}, SDK calls={sdk_calls.stat().st_size}')
 # Open the failed page during its retry. Its new notes must appear without another page turn.
-click('#items .error button:first-child')
+click('#items [data-work="2"] button:first-child')
 click('#closeSource')
 assert js('document.querySelector("#folio").textContent === "PDF 2 / 3" && document.querySelector("#notes").hidden')
-assert js('window.repairLink = document.activeElement; repairLink.matches("#items .error button:first-child")')
+assert js('window.repairLink = document.activeElement; repairLink.matches("#items .row button:first-child")')
 js('release["/prepare2"]()')
 wait('!document.querySelector("#ask").disabled')
 assert js('!document.querySelector("#notes").hidden && !!document.querySelector("#extract button")'), 'Repaired notes missing'
@@ -360,9 +368,9 @@ check_finished()
 # The previous report still has a page 3 button until the toggle handler rebuilds it.
 js('document.querySelector("#report").addEventListener("toggle", () => window.reportReady = true, {once:true})')
 click('#report summary')
-wait('window.reportReady && document.querySelector("#items .error button:last-child")?.textContent.includes("第 3 頁")')
+wait('window.reportReady && document.querySelector("#items .error .retry")?.textContent.includes("第 3 頁")')
 js('hold["/steps1"] = hold["/steps4"] = true')
-click('#items .error button:last-child')
+click('#items .error .retry')
 wait('release["/steps1"] !== undefined')
 # Local layout changes cannot pause or restart an outstanding lesson batch.
 click('#reading')
@@ -454,7 +462,15 @@ cdp('Emulation.clearDeviceMetricsOverride')
 wait('innerWidth > 760 && document.querySelector("#outline").open')
 click('#compare')
 click('#overview summary')
-assert js('''["研究問題", "既有困難", "方法", "結果", "界線", "圖 1 橫軸 B 組", "縱軸為件數", "趨勢", "結果僅適用於合成組別。", "Results apply only to synthetic groups.", "Cobalt counts"].every(t => document.querySelector("#overview").innerText.includes(t))''')
+assert js('''["研究問題", "既有困難", "方法", "結果", "界線", "圖 1 橫軸 B 組", "縱軸為件數", "趨勢", "結果僅適用於合成組別。"].every(t => document.querySelector("#overview").innerText.includes(t))''')
+assert js('''['#overviewPages', '#lesson'].every(id => {
+    const box = document.querySelector(id);
+    return box.querySelector('.sources') && !box.querySelector('.sources[open]') && !box.innerText.includes('核對 PDF') &&
+           [...box.querySelectorAll('button, blockquote')].every(el => el.closest('.sources'));
+})'''), 'Overview and lesson sources must be collapsed without hiding prose'
+tab_to('#overviewPages .sources summary')
+press('Enter')
+assert js('''["Results apply only to synthetic groups.", "Cobalt counts"].every(t => document.querySelector("#overview").innerText.includes(t))''')
 # In split view the notes grow above the active citation, with no modal to restore focus.
 tab_to('#overview button[data-page="1"]')
 js('window.citation = document.activeElement')
@@ -490,11 +506,13 @@ for parent, pages in (('#overview', [1, 3]), ('#lesson', [2, 1])):
     for phrase in ('真正問題', '成功判準', '必要條件', '作者主張', 'AI 推論', '隱含假設', '替代解釋', '驗證方法', '預期觀察', '推翻', '證據不足', '曝光量相同'):
         assert phrase in review, (review, phrase)
     assert ('比較兩端的計數' if parent == '#overview' else '回到圖中') in review
+    assert '核對 PDF' not in review
+    click(section + ' .sources summary')
     assert js(f'document.querySelectorAll("{section} button").length') == len(pages)
     for index, n in enumerate(pages, 1):
         button = f'{section} button:nth-of-type({index})'
         assert js(f'document.querySelector("{button}").innerText') == f'核對 PDF 第 {n} 頁'
-        assert js(f'document.querySelector("{button} + p").innerText') == quotes[n]
+        assert js(f'document.querySelector("{button} + blockquote").innerText') == quotes[n]
         click(button)
         wait('!document.querySelector("#image").hidden && document.querySelector("#image").naturalWidth > 0')
         assert js('document.querySelector("#folio").textContent') == f'PDF {n} / 3'
@@ -508,10 +526,12 @@ for parent, pages in (('#overview', [1, 3]), ('#lesson', [2, 1])):
 js('restoreImages()')
 assert js('calls.join(",")') == paid and sdk_calls.stat().st_size == 18
 click('#overview button[data-page="2"]')
-assert js('document.querySelector("#notes").open && document.querySelector("#extract").innerText.includes("Amber counts")')
+assert js('document.querySelector("#notes").open && document.querySelector("#extract").textContent.includes("Amber counts") && !document.querySelector("#extract .sources").open')
 click('#closeSource')
 # A citation inside page notes must not destroy the very trigger the dialog returns to.
 click('#notes summary')
+press('Enter')
+tab_to('#extract .sources summary')
 press('Enter')
 tab_to('#extract button')
 press('Enter')
@@ -545,7 +565,8 @@ def check_reading(advanced):
         assert (phrase in prose) == advanced, phrase
     assert '方法上，按組累計' in prose and '結果只比較' not in prose
     assert prose.index('先檢查分母' if advanced else 'Count 就是') < prose.index('回到圖中') < prose.index('因為每多一筆')
-    assert 'Amber counts rose from 2 to 6' in prose and '依組別計數後' not in prose
+    assert 'Amber counts rose from 2 to 6' not in prose and '依組別計數後' not in prose
+    assert js('document.querySelector("#anchor").textContent.includes("Amber counts rose from 2 to 6")')
     assert js('''!document.querySelector('#technicalBox').open && !document.querySelector('#exampleBox').open &&
               document.querySelector('#technicalBox + #exampleBox') !== null''')
 
@@ -590,7 +611,7 @@ assert js('document.querySelector("#change").innerText') == '只讓 B 組多一�
 assert js('document.querySelector("#example").innerText') == '假設 B 組原有 6 筆記錄，每筆在長條上佔一格，共 6 格。'
 assert js('document.querySelector("#exampleBox").innerText.includes("長條類比就失效")')
 click('#evidenceBox summary')
-assert js('document.querySelectorAll("#lesson blockquote").length') == 2
+assert js('document.querySelectorAll("#anchor blockquote").length') == 2
 cdp('Emulation.setEmulatedMedia', features=[{'name':'prefers-reduced-motion', 'value':'no-preference'}])
 click('#openQuestions')
 assert js('getComputedStyle(document.querySelector("#questions")).transitionTimingFunction.startsWith("cubic-bezier")')
@@ -607,7 +628,8 @@ click('#closeQuestions')
 cdp('Emulation.setEmulatedMedia', features=[])
 js('''window.topOfGuide = () => document.querySelector('#guide').getBoundingClientRect().top;
       window.passage = [...document.querySelectorAll('#card h2, #card p, #card summary, #card blockquote')]
-        .find(el => el.getBoundingClientRect().bottom > topOfGuide());
+        .find(el => !el.matches('details:not([open]) > :not(summary), details:not([open]) > :not(summary) *') &&
+                    el.getBoundingClientRect().bottom > topOfGuide());
       window.readingOffset = () => passage.getBoundingClientRect().top - topOfGuide();''')
 position = js('readingOffset()')
 assert js('document.querySelector("#guide").scrollTop > 0 && readingOffset() < 100'), position
@@ -627,7 +649,7 @@ print('Layout viewports:', desktop, '-> 360x800 ->', desktop)
 for w, h in [(360, 800), desktop]:
     cdp('Emulation.setDeviceMetricsOverride', width=w, height=h, deviceScaleFactor=1, mobile=False)
     wait(f'innerWidth === {w} && innerHeight === {h} && document.querySelector("#source").open === (innerWidth > 760)')
-    assert abs(js('readingOffset()') - position) <= 2, ('Viewport moved the passage', w, position, js('readingOffset()'))
+    assert abs(js('readingOffset()') - position) <= 2, ('Viewport moved the passage', w, position, js('[readingOffset(), passage.outerHTML.slice(0,100), savedEdge?.anchor.outerHTML.slice(0,100)]'))
     assert js('document.activeElement.id === "reading" && document.querySelector("#guide").scrollWidth <= document.querySelector("#guide").clientWidth')
     if w == 360:
         assert js('!document.querySelector("#compare").getClientRects().length && !document.querySelector("#outline").open')
@@ -680,7 +702,9 @@ assert js('''document.querySelectorAll('#lesson').length === 1 && document.query
           document.querySelector('#exampleBox').open && document.querySelector('#evidenceBox').open &&
           document.querySelector('#question').value === '切版草稿' && document.querySelector('#focus').innerText.includes('範例 1')''')
 assert js('calls.join(",")') == paid and sdk_calls.stat().st_size == 18
-click('#evidence button:last-of-type')
+click('#anchor summary')
+assert js('document.querySelector("#anchor").innerText.includes("Amber counts rose from 2 to 6")')
+click('#anchor button:last-of-type')
 wait('document.querySelector("#folio").textContent.includes("1 / 3")')
 assert js('document.querySelector("#source").matches(":modal")')
 click('#closeSource')
@@ -712,7 +736,9 @@ wait('document.querySelector("#focus").innerText.includes("範例 1") && !docume
 click('#reading')
 tab_to('#immerse')
 press('Enter')
-tab_to('#anchor button', 24)
+tab_to('#anchor summary', 24)
+press('Enter')
+tab_to('#anchor button')
 press('Enter')
 wait('document.querySelector("#source").matches(":modal")')
 press('Escape')
@@ -793,6 +819,8 @@ js('release["/ask1"]()')
 wait('document.querySelector("#answer blockquote") !== null')
 cdp('Emulation.setDeviceMetricsOverride', width=360, height=800, deviceScaleFactor=1, mobile=False)
 wait('innerWidth === 360 && !document.querySelector("#source").open')
+assert js('!document.querySelector("#answer .sources").open && document.querySelector("#answer").innerText.includes("作者明說")')
+click('#answer .sources summary')
 js('window.answerLink = document.querySelector("#answer button")')
 click('#answer button')
 wait('document.querySelector("#folio").textContent.includes("3 / 3") && document.querySelector("#image").naturalWidth > 0')
@@ -835,7 +863,7 @@ assert js('!document.querySelector("#answer").textContent && document.querySelec
 choose('goal', 'method')
 click('#route button:first-child')
 wait('document.querySelector("#step").innerText.includes("步驟 1 / 3") && document.querySelector("#folio").textContent.includes("2 / 3") && !document.querySelector("#image").hidden')
-assert js('!document.querySelector("#lesson").hidden && document.querySelectorAll("#lesson blockquote").length === 2 && document.querySelector("#usage").textContent.includes("20 /")')
+assert js('!document.querySelector("#lesson").hidden && document.querySelectorAll("#anchor blockquote").length === 2 && document.querySelector("#usage").textContent.includes("20 /")')
 assert js('calls.join(",")') == paid, 'Returning from step 2 reissued paid work'
 reload_page()
 wait('!document.querySelector("#lesson").hidden && document.querySelector("#usage").textContent.includes("20 /")')
@@ -896,7 +924,7 @@ check_bar('已處理教學 0/4', 0, 4)
 replacement = js('calls.join(",")')
 assert replacement == f'/replace,/replace,/preflight,/consent,{page_calls},/next0,/steps1'
 check_bar('估算中', 0, 4)
-assert js('document.querySelector("#usage").textContent.includes("6 /") && document.querySelector("#lesson").hidden && document.querySelector("#retryLesson").hidden && !document.querySelector("#mechanism").textContent && !document.querySelector("#design").textContent && !document.querySelector("#anchor").childElementCount && !document.querySelector("#evidence").childElementCount')
+assert js('document.querySelector("#usage").textContent.includes("6 /") && document.querySelector("#lesson").hidden && document.querySelector("#retryLesson").hidden && !document.querySelector("#mechanism").textContent && !document.querySelector("#design").textContent && !document.querySelector("#anchor").childElementCount')
 reload_page()
 wait('!document.querySelector("#desk").hidden && document.querySelector("#progress").textContent.includes("已處理教學 2/4")')
 assert js('!calls.length && document.querySelector("#replace").disabled && document.querySelector("#ask").disabled'), 'Reload did not wait safely'
@@ -955,6 +983,7 @@ check_bar('預計剩餘約', 3, 4)
 cdp('Emulation.clearDeviceMetricsOverride')
 assert js('/預計剩餘約 [1-9]\\d* (分|秒)/.test(document.querySelector("#eta").innerText)')
 wait('innerWidth > 760 && document.querySelector("#outline").open')
+click('#anchor summary')
 js('''window.citation = document.querySelector('#anchor button');
       citation.scrollIntoView({block:'center'});
       citation.focus({preventScroll:true});
@@ -1102,8 +1131,9 @@ assert js('''['step','focus','requires','lessonStatus','retryLesson','next'].eve
     !document.getElementById(id).textContent) && document.querySelector('#retryLesson').hidden &&
     document.querySelector('#next').hidden'''), 'Stale lesson controls'
 click('#report summary')
+click('#resume')  # A pause during a failed map prevents its automatic retry.
 js('release["/next0"]()')
-wait('document.querySelector("#progress").textContent.includes("部分成功") && !document.querySelector("#ask").disabled')
+wait('document.querySelector("#progress").textContent.includes("已暫停 · 下一項：重試建立地圖") && !document.querySelector("#ask").disabled')
 assert js('document.querySelector("#mapTitle").innerText.includes("模型建圖失敗")')
 click('#openQuestions')
 click('#question')
@@ -1112,16 +1142,17 @@ click('#closeQuestions')
 choose('level', 'advanced')
 choose('goal', 'result')
 assert js('document.querySelector("#question").value === "保留草稿" && document.querySelector("#route").childElementCount === 0')
+click('#extract .sources summary')
 assert js('document.querySelector("#extract").innerText.includes("Zircon") && document.querySelectorAll("#extract blockquote").length === 1')
 click('#report summary')
 wait('document.querySelector("#items .error button") !== null')
 assert js('document.querySelector("#items .error").innerText.includes("MODEL_FIELDS") && document.querySelector("#items .error button").innerText.includes("重建地圖")')
-assert js('''["模型引文", "PDF 原文", "略過 1 筆", "嘗試 1 次"].every(t => document.querySelector("#items").innerText.includes(t))
-          && document.querySelectorAll("#items .row > button").length === 4 && document.querySelectorAll("#items .row > details").length === 5'''), js('document.querySelector("#items").innerText')
+assert js('''document.querySelectorAll("#items .row > button").length === 4 && document.querySelectorAll("#items .row > details").length === 5''')
+assert js('''!document.querySelector("#extract h3") && !/略過|引文不完整/.test(document.querySelector("#extract").textContent)''')
 gap = js('''document.querySelector('#items .row[data-work="1"]').innerText''')
-assert '筆記引文缺口' in gap and '已略過 1 筆' in gap and '模型筆記成功' not in gap, gap
+assert '僅保留原文引文' in gap and '略過' not in gap and '嘗試' not in gap, gap
 assert js('calls.join(",")') == f'/replace,/preflight,/consent,{page_calls},/next0' and sdk_calls.stat().st_size == 48
-click('#items .error button')
+click('#resume')
 wait('document.querySelector("#usage").textContent.includes("8 / 8")')
 assert js('document.querySelector("#notes").open && document.querySelector("#topic").hidden')
 click('#route button:first-child')
@@ -1143,6 +1174,8 @@ assert js('document.querySelector("#question").value === "保留草稿" && promp
 send_question()
 wait('document.querySelector("#answer blockquote") && document.querySelector("#usage").textContent.includes("10 / 10")')
 assert sdk_calls.stat().st_size == 52 and js('prompts.length === 3 && calls.filter(s=>s.startsWith("/ask")).length === 2')
+assert js('document.querySelector("#answer").innerText.includes("已隱藏") && !document.querySelector("#answer .sources").open')
+click('#answer .sources summary')
 response = js('document.querySelector("#answer").innerText')
 assert '已隱藏' in response and 'Zircon calibration' in response and '作者明說' not in response and '實驗資料' not in response, response
 
@@ -1189,6 +1222,7 @@ progress = js('document.querySelector("#progress").textContent + document.queryS
 assert '部分成功' in progress and '完成教學 3/4' in progress and '教學引文缺口 1 步' in progress, progress
 click('#next')
 assert js('document.querySelector("#lessonStatus").innerText.includes("已隱藏")')
+click('#anchor summary')
 prose = js('document.querySelector("#lesson").innerText')
 assert 'Zircon calibration' in prose and '作者明說' not in prose and '帶讀解釋' not in prose, prose
 rate_quotes = js('[...document.querySelectorAll("#anchor blockquote")].map(q => q.innerText)')
@@ -1206,6 +1240,8 @@ def replace_with(path, *, identical=False):
     cdp('DOM.setFileInputFiles', nodeId=upload, files=[path if identical else other_paper(path)])
 for expected, code in enumerate(('HTTP_413', 'MODEL_LENGTH') * 2, 63):
     missing = expected > 64
+    limit = 1 if code == 'MODEL_LENGTH' else 50
+    js('window.prompts = []; window.confirm = msg => {prompts.push(msg); return false;}')
     if missing:
         replace_with(str(Path(fixture).with_suffix('.missing.pdf')))
         wait('!document.querySelector("#budget").hidden && !document.querySelector("#approve").disabled')
@@ -1213,22 +1249,26 @@ for expected, code in enumerate(('HTTP_413', 'MODEL_LENGTH') * 2, 63):
         local = js('document.querySelector("#localErrors").innerText')
         assert '第 2 頁' in local and 'PDF_NO_TEXT' in local and '無可用文字' in local, local
         assert sdk_calls.stat().st_size == expected - 1
+        js(f'document.querySelector("#limit").value = {limit}')
         click('#approve')
     else:
         replace_with(fixture)
-        approve()
+        approve(limit)
     wait('!document.querySelector("#desk").hidden && !document.querySelector("#wholeError").hidden && !document.querySelector("#replace").disabled')
     error = js('document.querySelector("#wholeError").innerText')
-    assert code in error and '不自動重送' in error and 'private' not in error, error
+    assert code in error and ('不自動重送' in error) == (code == 'HTTP_413') and 'private' not in error, error
+    assert js('prompts.length') == int(code == 'MODEL_LENGTH')
+    if limit == 1:
+        assert js('prompts[0].includes("第 1 頁") && prompts[0].includes("再付費呼叫一次")')
     assert '單頁' in error and '第 1 頁' in error and not js('document.querySelector("#wholeError button") !== null'), error
     if missing:
         assert '第 2 頁' in error and '無可用文字' in error, error
     click('#report summary')
-    wait('document.querySelector("#items").innerText.includes("嘗試 1 次")')
-    assert js('document.querySelectorAll("#items .row[data-work^=\\"-\\"]").length') == (3 if missing else 5)
+    wait(f'document.querySelector("#items").innerText.includes("{code}")')
+    assert js('document.querySelectorAll("#items .row[data-work^=\\"-\\"]").length') == 1
     retries = js('[...document.querySelectorAll("#items .row[data-work=\\"-2\\"] .retry")].map(b => b.innerText)')
-    assert not retries if code == 'HTTP_413' else len(retries) == 1 and '第 1 頁' in retries[0], retries
-    assert js('document.querySelector("#overview").hidden && document.querySelector("#usage").innerText.includes("1 / 50")')
+    assert not retries if code == 'HTTP_413' else len(retries) == 2 and '第 1 頁' in retries[0] and '只重試' in retries[1], retries
+    assert js(f'document.querySelector("#overview").hidden && document.querySelector("#usage").innerText.includes("1 / {limit}")')
     assert js('calls.join(",")') == '/replace,/preflight,/consent,/prepare-2,/pages-2'
     assert sdk_calls.stat().st_size == expected
 replace_with(str(Path(fixture).with_suffix('.long.pdf')))
@@ -1260,40 +1300,56 @@ click('#resume')
 wait('!!release["/prepare-23"]')
 check_bar('第 1 層整合階段 0%', 0, 10)
 check_bar('本階段已處理 0/10 組 · 全篇筆記成功 21/21 頁', 0, 10)
-js('release["/prepare-23"]()')
-wait('document.querySelector("#wholeError").innerText.includes("MODEL_LENGTH")')
-assert js('document.querySelector("#overview").hidden && document.querySelector("#progress").innerText.includes("整合未完成")')
+js('window.prompts = []; window.confirm = msg => { prompts.push(msg); return false; }; release["/prepare-23"]()')
+wait('prompts.length && document.querySelector("#wholeError").innerText.includes("MODEL_LENGTH")')
+assert js('document.querySelector("#overview").hidden && document.querySelector("#progress").innerText.includes("已暫停 · 下一項：重試第 5 層整合")')
+assert js('prompts.length === 1 && prompts[0].includes("第 5 層整合")')
 assert sdk_calls.stat().st_size == 107
 click('#report summary')
-wait('document.querySelector("#items").innerText.includes("重試第 5 層整合")')
+wait('document.querySelector("#items").innerText.includes("重試並繼續分析 · 第 5 層整合")')
 assert js('document.querySelectorAll("#items .row > details").length') == 40
-counts = js('document.querySelector("#counts").innerText')
-labels = js('[...document.querySelectorAll("#items .row > details > summary")].map(s => s.innerText)')
 report = js('document.querySelector("#report").innerText')
-missing = [text for text in ('重試逐頁分析只重送該頁圖文', '重試整合只重送該對分組的整合資料，不重送圖片') if text not in report]
-assert '逐頁與整合成功 19 組、概覽不完整 21 組' in counts and sum('概覽不完整' in s for s in labels) == 21 and not missing, (counts, labels, missing)
+assert '已取得筆記 21/21 頁' in report and '重試整合只重送該對分組的整合資料，不重送圖片' in report, report
+assert '概覽不完整' not in report and '嘗試' not in report, report
+first = js('document.querySelector("#items .row > details").textContent')
+assert '如何看出各組差異？' in first and '核對 PDF 第 1 頁' in first, first
+assert not any(s in first for s in ('缺證', '無法判定', '略過', '缺少', '整合', '既有困難', '方法', '結果', '界線', '無效主張')), first
 js('window.prompts = []; window.confirm = msg => { prompts.push(msg); return prompts.length === 1; }; hold["/retry-42"] = true')
 click('#items .error button')
 wait('!!release["/retry-42"]')
+assert js('!document.querySelector("#resume").hidden && !document.querySelector("#resume").disabled')
 click('#items .row > details > summary')
+click('#items .row > details[open] .sources summary')
 js('''window.firstGroup = document.querySelector('#items details[open] button');
       firstGroup.scrollIntoView({block:'center'}); firstGroup.focus({preventScroll:true});
       window.beforeMerge = firstGroup.getBoundingClientRect().top; release['/retry-42']()''')
 wait('document.querySelector("#progress").innerText.includes("已暫停 · 下一項：建立地圖")')
 assert js('document.querySelectorAll("#items .row > details").length === 41')
+report = js('document.querySelector("#report").innerText')
+assert '費用' in report and not any(s in report for s in ('嘗試', '整合', '略過', '重試逐頁', '失敗 1 組')), report
+assert not js('document.querySelector("#items .retry")')
 assert js('''document.activeElement === firstGroup && firstGroup.closest('details').open &&
              Math.abs(firstGroup.getBoundingClientRect().top - beforeMerge) <= 2'''), 'Merge rebuilt an open group'
 assert js('!document.querySelector("#overview").hidden && document.querySelector("#usage").innerText.includes("42 / 42")')
-assert sdk_calls.stat().st_size == 108 and js('prompts.length') == 1
+assert sdk_calls.stat().st_size == 108 and js('prompts.length === 2 && prompts[1].includes("建立地圖")')
 click('#resume')
-wait('prompts.length === 2 && document.querySelector("#progress").innerText.includes("已暫停 · 下一項：建立地圖")')
+wait('prompts.length === 3 && document.querySelector("#progress").innerText.includes("已暫停 · 下一項：建立地圖")')
 assert sdk_calls.stat().st_size == 108
 assert js('calls.join(",")') == ','.join(f'/prepare-{i},/pages-{i}' for i in range(3, 43)) + ',/prepare-42,/retry-42'
 pair = str(Path(fixture).with_suffix('.pair.pdf'))
 replace_with(pair)
 wait('!document.querySelector("#budget").hidden && !document.querySelector("#approve").disabled')
-js('window.prompts = []; window.confirm = msg => { prompts.push(msg); return false; }; document.querySelector("#limit").value = 2')
+js('window.prompts = []; window.confirm = msg => { prompts.push(msg); return false; }; document.querySelector("#limit").value = 3')
+js('delete release["/pages-3"]; hold["/pages-3"] = true')
 click('#approve')
+wait('!!release["/pages-3"]')
+click('#resume')
+js('release["/pages-3"]()')
+wait('document.querySelector("#usage").innerText.includes("2 / 3") && !document.querySelector("#ask").disabled')
+js('document.querySelector("#liveLimit").value = 2')
+click('#applyLimit')
+wait('document.querySelector("#usage").innerText.includes("2 / 2") && !document.querySelector("#resume").disabled')
+click('#resume')
 wait('prompts.length || document.querySelector("#wholeError").innerText.includes("MERGE_STALLED")')
 assert js('prompts') == [], js('prompts')
 assert js('document.querySelector("#usage").innerText.includes("2 / 2") && document.querySelector("#resume").hidden')
@@ -1334,11 +1390,12 @@ click('#overview summary')
 overview = js('document.querySelector("#overview").innerText')
 assert '模型筆記缺證：PDF 第 2 頁' in overview and '預檢缺頁' not in overview, (labels, overview)
 click('#overview summary')
-assert ["概覽不完整" in label for label in labels] == [False, True, True], labels
-assert js('document.querySelector("#counts").innerText.includes("逐頁與整合成功 1 組、概覽不完整 2 組")')
+assert all('概覽不完整' not in label and '嘗試' not in label for label in labels), labels
+assert js('document.querySelector("#counts").innerText.includes("失敗 1 頁") && !!document.querySelector("#items .error .retry")')
 assert sdk_calls.stat().st_size == 119
 # A delayed answer cannot collapse a group or steal its focused PDF link.
 click('#items .row > details > summary')
+click('#items .row > details[open] .sources summary')
 click('#openQuestions')
 js('window.confirm = () => true; delete release["/ask1"]; hold["/ask1"] = true')
 cdp('Input.insertText', text='這篇的條件？')
@@ -1402,6 +1459,7 @@ for work, count in [('#items .error button:last-child', 128), ('#resume', 132)]:
     if work == '#resume':
         wait('!!release["/next0"]')
         assert js('document.querySelector("#answer blockquote") && document.querySelector("#folio").textContent === "PDF 2 / 3"')
+        click('#extract .sources summary')
         js('''window.reading = document.querySelector('#extract button');
               reading.scrollIntoView({block:'center'}); reading.focus({preventScroll:true});
               window.readAt = reading.getBoundingClientRect().top''')
@@ -1417,6 +1475,8 @@ for work, count in [('#items .error button:last-child', 128), ('#resume', 132)]:
                  document.querySelector('#question').value === '原頁的問題？' '''), 'Stale answer after ' + work
 assert '學習說明' not in preview_question(0)
 click('#closeQuestions')
+# Keep a scrollable reader even when the first group contains only one supported claim.
+cdp('Emulation.setDeviceMetricsOverride', width=1100, height=480, deviceScaleFactor=1, mobile=False)
 # No reload or selected page. The first group is already readable before merge or refusal.
 movement = []
 for limit, expected in [(3, 135), (2, 137)]:
@@ -1428,6 +1488,7 @@ for limit, expected in [(3, 135), (2, 137)]:
     wait('!!release["/prepare-3"]')
     click('#report summary')
     click('#items .row > details > summary')
+    click('#items .row > details[open] .sources summary')
     js('''window.linkBefore = document.querySelector('#items details[open] button');
           linkBefore.scrollIntoView({block:'center'}); linkBefore.focus({preventScroll:true});
           window.topBefore = linkBefore.getBoundingClientRect().top''')
@@ -1442,6 +1503,7 @@ for limit, expected in [(3, 135), (2, 137)]:
     if not js('''linkBefore.closest('details').open && document.activeElement === linkBefore &&
                  Math.abs(linkBefore.getBoundingClientRect().top - topBefore) <= 2'''):
         movement.append(('first group', limit))
+cdp('Emulation.clearDeviceMetricsOverride')
 replace_with(fixture)
 approve(limit=5)
 wait('!document.querySelector("#desk").hidden && !document.querySelector("#replace").disabled && document.querySelector("#progress").innerText.includes("已暫停 · 下一項：建立地圖")')
@@ -1484,6 +1546,7 @@ assert '甲篇' not in review and quotes[2] not in review, review
 assert all(text in review for text in ('比較兩端的計數。', '組別的事件率是否不同？', quotes[1], quotes[3])), review
 click('#overview summary')
 click('#overview .critique summary')
+click('#overview .critique .sources summary')
 assert js('document.querySelector("#overview .critique button:nth-of-type(2)").innerText') == '核對 PDF 第 3 頁'
 click('#overview .critique button:nth-of-type(2)')
 wait('document.querySelector("#folio").textContent === "PDF 3 / 3" && !document.querySelector("#image").hidden')
@@ -1538,7 +1601,7 @@ click('#readCache')
 wait('!document.querySelector("#desk").hidden && !document.querySelector("#replace").disabled')
 assert js('document.querySelector("#progress").innerText.includes("全篇筆記成功 2/2 頁")')
 click('#report summary')
-wait('document.querySelector("#items").innerText.includes("合讀回覆已收到")')
+wait('document.querySelectorAll("#items .row > button").length === 2')
 assert not js('document.querySelectorAll("#items .row > details").length')
 assert sdk_calls.stat().st_size == 145
 # Reopening a failed group must not send the untouched tail on budget consent alone.
@@ -1565,19 +1628,164 @@ click('#resume')
 wait('prompts.length === 3 && !document.querySelector("#resume").disabled')
 assert js('prompts[2].includes("再付費呼叫一次") && prompts[2].includes("第 3 頁") && document.querySelector("#counts").textContent.includes("已取得筆記 1/21 頁")')
 assert js('calls.slice(-2).join(",") === "/prepare-3,/pages-3"') and sdk_calls.stat().st_size == 147
+# Page one recovers on attempt three; page two retries without another click. Pause during its successful retry.
+replace_with(fixture)
+js('prompts.length = 0; delete release["/retry-3"]; hold["/retry-3"] = true')
+approve()
+wait('!!release["/retry-3"]')
+assert js('calls.slice(-10).join(",")') == '/prepare-2,/pages-2,/prepare-2,/retry-2,/prepare-2,/retry-2,/prepare-3,/pages-3,/prepare-3,/retry-3'
+assert js('document.querySelector("#wholeError").hidden && document.querySelector("#counts").textContent.includes("已取得筆記 1/3 頁")')
+click('#report summary')
+wait('document.querySelector("#items").innerText.includes("正在重試")')
+assert js('document.querySelector("#progress").innerText.includes("第 2/3 次請求") && document.querySelector("#items").innerText.includes("MODEL_JSON")')
+assert js('!document.querySelector("#items .retry") && !/private|可手動再試|受阻/.test(document.querySelector("#report").innerText)')
+click('#resume')
+js('release["/retry-3"]()')
+wait('!document.querySelector("#replace").disabled && document.querySelector("#progress").innerText.includes("已暫停")')
+assert js('!prompts.length && calls.at(-1) === "/retry-3" && document.querySelector("#counts").innerText.includes("已取得筆記 2/3 頁")')
+assert sdk_calls.stat().st_size == 152
+cdp('Emulation.setDeviceMetricsOverride', width=360, height=800, deviceScaleFactor=1, mobile=False)
+wait('innerWidth === 360')
+assert js('document.querySelector("#notePrev").disabled && document.querySelector("#notePage").innerText === "1 / 3"')
+click('#noteNext')
+wait('document.querySelector("#image").alt.includes("第 2 頁")')
+assert js('document.querySelector("#notes").open && document.querySelector("#notes summary").innerText.includes("第 2 頁") && !!document.querySelector("#extract button")'), js('[document.querySelector("#notes").open, document.querySelector("#notes summary").innerText, document.querySelector("#extract").childElementCount]')
+click('#noteNext')
+assert js('document.querySelector("#noteNext").disabled && document.querySelector("#notes").hidden && document.querySelector("#noteState").innerText.includes("尚未完成")')
+click('#notePrev')
+assert js('document.querySelector("#folio").textContent.includes("2 / 3") && document.querySelector("#guide").scrollWidth <= document.querySelector("#guide").clientWidth')
+assert sdk_calls.stat().st_size == 152
+cdp('Emulation.clearDeviceMetricsOverride')
+# Resume consumes the saved failure's remaining attempts, never skipping ahead or starting a fourth call.
+replace_with(fixture)
+js('delete release["/pages-2"]; hold["/pages-2"] = true')
+approve()
+wait('!!release["/pages-2"]')
+assert js('document.querySelector("#liveLimit").valueAsNumber === 100 && !document.querySelector("#toggleUnlimited").disabled')
+js('window.confirm = msg => {prompts.push(msg); return false;}')
+click('#toggleUnlimited')
+assert js('prompts.length === 1 && prompts[0].includes("額外費用") && calls.at(-1) === "/pages-2"')
+js('prompts.length=0; window.confirm = msg => {prompts.push(msg); return true;}')
+click('#toggleUnlimited')
+wait('document.querySelector("#usage").innerText.includes("無限制模式")')
+js('document.querySelector("#liveLimit").value=0')
+click('#applyLimit')
+wait('!document.querySelector("#toggleUnlimited").disabled && document.querySelector("#toggleUnlimited").innerText.includes("恢復 0")')
+click('#toggleUnlimited')
+wait('document.querySelector("#usage").innerText.includes("1 / 0")')
+assert js('prompts.length === 1 && calls.slice(-3).join(",") === "/budget,/budget,/budget"')
+js('release["/pages-2"]()')
+wait('!document.querySelector("#replace").disabled && !document.querySelector("#retryCost").hidden')
+assert js('document.querySelector("#retryCost").innerText.includes("每頁含首次最多 3 次")')
+assert sdk_calls.stat().st_size == 153
+assert js('document.querySelector("#usage").innerText.includes("1 / 0") && prompts.length === 1')
+click('#toggleUnlimited')
+wait('document.querySelector("#usage").innerText.includes("無限制模式")')
+js('calls.length = prompts.length = 0')
+click('#resume')
+wait('!document.querySelector("#replace").disabled && document.querySelector("#wholeError").innerText.includes("三次上限")')
+assert js('calls.join(",")') == '/prepare-2,/retry-2,/prepare-2,/retry-2'
+assert js('document.querySelector("#resume").hidden && !prompts.length') and sdk_calls.stat().st_size == 155
+click('#noteNext')
+assert js('document.querySelector("#noteState").innerText.includes("尚未完成")')
+click('#notePrev')
+assert js('document.querySelector("#noteState").innerText.includes("未取得")'), 'Exhausted negative-ID leaf shown as pending'
 single = str(Path(fixture).with_suffix('.single.pdf'))
 replace_with(single, identical=True)
 wait('!document.querySelector("#budget").hidden && !document.querySelector("#approve").disabled')
+assert js('!document.querySelector("#unlimited").checked && document.querySelector("#limit").valueAsNumber === 100')
 assert '逐頁分析 1 次' in js('document.querySelector("#estimate").innerText')
 click('#approve')
 wait('!document.querySelector("#lesson").hidden && !document.querySelector("#replace").disabled && document.querySelector("#progress").innerText.includes("全部完成")')
-assert sdk_calls.stat().st_size == 150
+assert sdk_calls.stat().st_size == 158
 replace_with(single, identical=True)
 wait('!document.querySelector("#budget").hidden && !document.querySelector("#readCache").hidden')
 estimate = js('document.querySelector("#estimate").innerText')
 assert '沿用已快取的單頁概覽' in estimate and '未完成工作預估 0 次' in estimate and '逐頁分析 1 次' not in estimate, estimate
-assert sdk_calls.stat().st_size == 150
-print('PASS: HTTP_413 reopen, no automatic resend, explicit confirmation and individual overage; HTTP_413 and MODEL_LENGTH with/without missing page 2, 21-page analysis and five text-only merge levels, pause/reload, note gaps distinct from preflight, one confirmed retry and local stop without overage before or after successful/failed QA; QA preview, clear, replacement during delayed answers and repair/remap invalidation; first merge failure/refusal and failed page focus, pending preview invalidation, comparison targets; cross-document read-only overview, reauthorization and individual overage approval; single-page and legacy whole-paper cache estimates, blocked merge estimates, split-view citation focus; 150 total mock calls')
+assert sdk_calls.stat().st_size == 158
+click('#readCache')
+wait('!document.querySelector("#desk").hidden && !document.querySelector("#replace").disabled')
+# Restart after attempt one. Consent retries only the merge; third failure falls back locally.
+replace_with(pair)
+wait('!document.querySelector("#budget").hidden')
+js('prompts.length = 0; window.confirm = msg => {prompts.push(msg); return false;}; document.querySelector("#limit").value = 3')
+click('#approve')
+wait('prompts.length && !document.querySelector("#replace").disabled')
+assert sdk_calls.stat().st_size == 161 and js('prompts[0].includes("第 1 層整合")')
+repeat = str(Path(pair).with_suffix('.other.pdf'))
+replace_with(repeat, identical=True)
+wait('!document.querySelector("#budget").hidden')
+estimate = js('document.querySelector("#estimate").innerText')
+assert '剩餘最多 2 次' in estimate and '自動重試' in estimate and '未完成工作預估 3–35 次' in estimate, estimate
+js('prompts.length = 0; document.querySelector("#limit").value = 5; delete release["/retry-4"]; hold["/retry-4"] = true')
+click('#approve')
+wait('!!release["/retry-4"]')
+assert js('document.querySelector("#wholeError").hidden && document.querySelector("#progress").innerText.includes("第 2/3 次請求")')
+js('release["/retry-4"]()')
+wait('prompts.length && !document.querySelector("#replace").disabled')
+assert js('calls.slice(-4).join(",") === "/prepare-4,/retry-4,/prepare-4,/retry-4" && prompts[0].includes("建立地圖")')
+assert sdk_calls.stat().st_size == 163 and js('document.querySelector("#overviewTitle").innerText.includes("備援")')
+click('#overview summary')
+assert js('document.querySelector("#overview").innerText.includes("未生成該組摘要") && document.querySelectorAll("#overviewPages button").length === 2')
+replace_with(repeat, identical=True)
+wait('!document.querySelector("#budget").hidden')
+assert js('document.querySelector("#estimate").innerText.includes("不再重送該組")')
+js('prompts.length = 0; document.querySelector("#limit").value = 8; delete release["/retry0"]; hold["/retry0"] = true')
+click('#approve')
+wait('!!release["/retry0"]')
+assert js('document.querySelector("#mapTitle").innerText.includes("正在重試") && document.querySelector("#progress").innerText.includes("第 2/3 次請求")')
+js('release["/retry0"]()')
+wait('!document.querySelector("#lesson").hidden && !document.querySelector("#replace").disabled')
+assert js('calls.join(",") === "/replace,/preflight,/consent,/next0,/retry0,/steps1" && !prompts.length'), js('calls')
+assert sdk_calls.stat().st_size == 166 and js('document.querySelector("#progress").innerText.includes("部分成功")')
+# Final omissions, unlike missing optional fields in per-page notes, must be disclosed.
+replace_with(pair)
+wait('!document.querySelector("#budget").hidden')
+click('#approve')
+wait('!document.querySelector("#lesson").hidden && !document.querySelector("#replace").disabled')
+assert js('document.querySelector("#progress").innerText.includes("部分成功") && document.querySelector("#overviewTitle").innerText.includes("部分概覽")')
+click('#overview summary')
+assert js('document.querySelector("#overviewText").innerText.includes("部分概覽內容未通過核對")')
+assert sdk_calls.stat().st_size == 171
+# A provider size rejection never resubmits. Changing mode invalidates the plan, not the draft.
+click('#openQuestions')
+click('#question')
+cdp('Input.insertText', text='實驗如何切分？')
+send_question()
+wait('document.querySelector("#answer").innerText.includes("HTTP_413") && !document.querySelector("#ask").disabled')
+assert js('document.querySelector("#answer").innerText.includes("精簡文字") && document.querySelector("#ask").innerText.includes("預覽")')
+preview_question()
+click('#textOnly')
+assert js('document.querySelector("#question").value === "實驗如何切分？" && !document.querySelector("#questionPreview").innerText && document.querySelector("#ask").innerText.includes("預覽")')
+click('#ask')
+wait('document.querySelector("#ask").innerText.includes("確認送出") && !document.querySelector("#ask").disabled')
+plan = js('document.querySelector("#questionPreview").innerText')
+assert '精簡文字' in plan and 'PDF 第 1 頁' in plan and '不傳圖片、筆記或近期對話' in plan, plan
+assert sdk_calls.stat().st_size == 172
+click('#ask')
+wait('document.querySelector("#answer blockquote") && !document.querySelector("#ask").disabled')
+assert js('document.querySelector("#answer").innerText.includes("精簡文字") && document.querySelector("#question").value === "實驗如何切分？"')
+assert sdk_calls.stat().st_size == 173
+click('#closeQuestions')
+# No selected page yet. Arrow navigation still starts at page 1.
+replace_with(pair)
+wait('!document.querySelector("#budget").hidden')
+js('delete release["/prepare-2"]; hold["/prepare-2"] = true')
+click('#approve')
+wait('!!release["/prepare-2"]')
+click('#compare')
+click('#following')
+wait('document.querySelector("#folio").innerText.includes("2 / 2")')
+js('release["/prepare-2"]()')
+wait('document.querySelector("#wholeError").innerText.includes("HTTP_400") && !document.querySelector("#replace").disabled')
+replace_with(repeat, identical=True)
+wait('!document.querySelector("#budget").hidden')
+assert js('document.querySelector("#estimate").innerText.includes("不自動送出後續工作")')
+click('#approve')
+wait('!document.querySelector("#desk").hidden && !document.querySelector("#replace").disabled')
+assert js('calls.at(-1) === "/consent" && document.querySelector("#wholeError").innerText.includes("HTTP_400")')
+assert sdk_calls.stat().st_size == 174
+print('PASS: HTTP_413 reopen, no automatic resend, explicit confirmation and individual overage; HTTP_413 and MODEL_LENGTH with/without missing page 2, 21-page analysis and five text-only merge levels, pause/reload, note gaps distinct from preflight, one confirmed retry and local stop without overage before or after successful/failed QA; QA preview, clear, replacement during delayed answers and repair/remap invalidation; first merge failure/refusal and failed page focus, pending preview invalidation, comparison targets; cross-document read-only overview, reauthorization and individual overage approval; single-page and legacy whole-paper cache estimates, blocked merge estimates, split-view citation focus; MODEL_JSON auto retry, pause, resume and three-attempt stop; merge fallback on reopen, map automatic retry, omitted final claims, HTTP_400 stop, QA 413 and explicit compact text preview, 174 total mock calls')
 print('PASS: local preflight and consent, QA revision and budget after failure, adaptive layouts, passage position, reduced motion, mobile dialog focus, draft retention across route changes, stale answer removal, draft isolation on replacement, native preference controls during analysis, map failure and recovery, partial quote, HTTP 401/403 stop, single approved and refused overage, viewport progress, phase percentage and ETA, progress hidden after completion and reload, upload, in-flight page and lesson reloads, pause/resume, remap, automatic four-route union, sourced overview, same-step local level switch, main prose, technical detail order and reset, partial success, explicit retry, progressive detail, cross-page evidence, stale image, image during QA, citations, no evidence, cached reload, failed/cancelled/successful replacement')
 """
 
@@ -1733,8 +1941,8 @@ async def smoke(folder):
         repaired['steps'][0]['requires'] = [99]
         def missing_difficulty(req):
             data = chapter_response(req)
-            data['overview']['limits'] = data['overview']['difficulty']
-            data['overview']['difficulty'] = None
+            data['overview'].update(difficulty=None, result=None, limits=None,
+                                    method=dict(text='無效主張', pages=[1], citations=['@missing']))
             return data
 
         def note_gap(req):
@@ -1762,6 +1970,10 @@ async def smoke(folder):
             overview['critique']['problem'] = '甲篇的中段能否代表整體？'
             return data
 
+        def omitted_final(req):
+            data = chapter_response(req)
+            data['overview']['difficulty'] = dict(data['overview']['difficulty'], citations=['@missing'])
+            return data
         responses = iter([first_page, [evidence(1)], [evidence(1)], integrate, integrate,
                           evidence(2), integrate, integrate, paths([1, 2]), lesson(1), lesson(2),
                           evidence(3), integrate, plan, lesson(2, 1), lesson(1), lesson(3), lesson(1),
@@ -1783,7 +1995,12 @@ async def smoke(folder):
                           missing_difficulty, chapter_response, reply('private', 'length'),
                           missing_difficulty, chapter_response, [evidence(1)], [evidence(1)], [evidence(1)], integrate, another_claim,
                           paths([1, 1]), lesson(1), lesson(1), httpx.Response(413, text='private'), chapter_response,
-                          [evidence(1)], paths([1]), lesson(1)])
+                          reply('private'), reply('{"private":'), [evidence(1)], reply('private'), [evidence(2)],
+                          reply('private'), reply('private'), reply('private'),
+                          [evidence(1)], paths([1]), lesson(1),
+                          chapter_response, chapter_response, {}, {}, {}, {}, paths([1]), lesson(1),
+                          chapter_response, chapter_response, omitted_final, paths([1]), lesson(1),
+                          httpx.Response(413, text='private'), wire(1), httpx.Response(400)])
 
         chapter_calls = []
         async def handle(req):

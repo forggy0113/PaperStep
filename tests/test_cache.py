@@ -483,6 +483,110 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
                 await act(reader, 'retry', page=-1, allow=True)
             self.assertEqual(len(self.calls), 3)
 
+    async def test_exhausted_merge_reopens_as_verified_notes_then_builds_map(self):
+        from tests.test_reader import chapter_response
+        class Fifteen(Sample):
+            count = 15
+        def handle(req):
+            body = json.loads(req.content)['messages'][1]['content']
+            data = chapter_response(req)
+            if isinstance(body, list):
+                self.calls.append('leaf')
+            else:
+                ctx = json.loads(body)
+                if 'groups' not in ctx:
+                    self.calls.append('map')
+                    return respond(req, {} if self.calls.count('map') < 2 else paths([13, 14]))
+                self.calls.append(ctx)
+                if data['pages'] == [13, 14]:
+                    data['overview']['limits'] = data['overview']['question']  # Only page 13 cited.
+                    data['overview']['question']['text'] = 'DO NOT TRUST'
+            return respond(req, data)
+        async with mocked(handle) as api:
+            reader = await self.reopen(api, doc=Fifteen())
+            await act(reader, 'consent', limit=24)
+            view = await read_pages(reader)
+            n = view['page_retry']
+            self.assertEqual(n, -23)
+            self.assertEqual(view['errors'][n]['code'], 'SOURCE_PAGE')
+            reader = await self.reopen(api, doc=Fifteen())
+            self.assertEqual(reader.state()['estimate']['retries'], {n: 2})
+            await act(reader, 'consent', limit=24)
+            await act(reader, 'retry', page=n)
+            view = await act(reader, 'retry', page=n)
+            self.assertEqual(view['groups'][n]['overview']['fallback'], 'SOURCE_PAGE')
+            self.assertEqual(view['attempts'][n], 3)
+            self.assertNotIn(n, view['errors'])
+            self.assertEqual(view['used'], 24)
+            # Same ledger as before fallback support: no replacement summary, three failed sends.
+            self.assertNotIn(reader._work(n), reader.saved)
+            reader = await self.reopen(api, doc=Fifteen())
+            reopened = reader.state()
+            self.assertEqual(reopened['groups'][n], view['groups'][n])
+            self.assertEqual(reopened['evidence'], view['evidence'])
+            self.assertEqual(len(self.calls), 24)
+            with self.assertRaises(ValueError):
+                await act(reader, 'next')
+            await act(reader, 'consent', limit=24)
+            with self.assertRaises(ValueError):
+                await act(reader, 'retry', page=n, allow=True)
+            with self.assertRaises(ValueError):
+                await act(reader, 'next')
+            await act(reader, 'budget', limit=50)
+            self.assertEqual((await read_pages(reader))['pending'], 0)
+            parent = next(c for c in self.calls if isinstance(c, dict) and list(c['fragments']) == ['13', '14', '15'])
+            self.assertNotIn('DO NOT TRUST', str(parent))
+            for page, note in zip((13, 14), parent['notes']):
+                self.assertEqual(note['page'], page)
+                self.assertEqual([parent['fragments'][str(page)][k].strip() for k in note['quotes']],
+                                 view['evidence'][page]['quotes'])
+            self.assertEqual((await act(reader, 'next'))['page_retry'], 0)
+            reader = await self.reopen(api, doc=Fifteen())
+            self.assertEqual(reader.state()['estimate']['retries'], {0: 2})
+            await act(reader, 'consent', limit=50)
+            self.assertTrue((await act(reader, 'retry', page=0))['paths'])
+            self.assertEqual(self.calls.count('leaf'), 15)
+            self.assertEqual(sum(isinstance(c, dict) and list(c['fragments']) == ['13', '14'] for c in self.calls), 3)
+            self.assertTrue((await self.reopen(api, doc=Fifteen())).state()['paths'])
+    async def test_merge_fallback_requires_two_verified_sides_and_retryable_failure(self):
+        import httpx
+        from tests.test_reader import chapter_response
+        class Pair(Sample):
+            count = 2
+        for mode in ('gap', 'auth', 'capacity'):
+            def handle(req):
+                self.calls.append(req)
+                if len(self.calls) <= 2:
+                    result = chapter_response(req)
+                    if len(self.calls) == 2 and mode == 'gap':
+                        result['pages'][0]['note']['quotes'] = ['unverified']
+                    return respond(req, result)
+                return httpx.Response(403) if len(self.calls) == 5 and mode == 'auth' else respond(req, {})
+            self.calls.clear()
+            async with mocked(handle) as api:
+                reader = await self.reopen(api, content=mode.encode(), doc=Pair())
+                await act(reader, 'consent', limit=5)
+                await read_pages(reader)
+                await act(reader, 'retry', page=-4)
+                view = await act(reader, 'retry', page=-4)
+                if mode == 'capacity':
+                    self.assertEqual(view['overview']['fallback'], 'MODEL_FIELDS')
+                    reader.MAX_BYTES = 1
+                    self.assertFalse(reader.state()['pending_billable'])
+                    view = await act(reader, 'next')
+                    self.assertEqual(view['errors'][0]['code'], 'INPUT_CAPACITY')
+                else:
+                    reopened = await self.reopen(api, content=mode.encode(), doc=Pair())
+                    for state in (view, reopened.state()):
+                        self.assertIsNone(state['overview'])
+                        self.assertFalse(state['errors'][-4]['retryable'])
+                        self.assertIsNone(state['pending'])
+                        if mode == 'gap':
+                            self.assertIn('無法備援', state['errors'][-4]['action'])
+                        else:
+                            self.assertEqual(state['errors'][-4]['code'], 'HTTP_403')
+                self.assertEqual(len(self.calls), 5)
+
     async def test_rebuilt_dependencies_do_not_replay_failed_map_or_merge(self):
         from unittest.mock import patch
         import httpx
@@ -520,15 +624,23 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
                             if not status:
                                 for _ in range(2):
                                     view = await act(reader, 'retry', page=work)
-                            self.assertFalse(view['errors'][work]['retryable'])
+                            if work and not status:
+                                self.assertEqual(view['overview']['fallback'], 'MODEL_FIELDS')
+                            else:
+                                self.assertFalse(view['errors'][work]['retryable'])
                             await act(reader, 'purge', confirm=True)
                     count = 1 if status else 3
                     if view['pending'] == work:
                         await act(reader, 'next')
                     self.assertEqual(len(sent), count, 'automatic replay after rebuilding dependencies')
-                    self.assertIsNone(view['pending'])
                     self.assertEqual(view['attempts'][work], count)
-                    self.assertEqual(view['errors'][work]['retryable'], bool(status))
+                    if work and not status:
+                        self.assertEqual(view['pending'], 0)
+                        self.assertEqual(view['overview']['fallback'], 'MODEL_FIELDS')
+                        self.assertNotIn(work, view['errors'])
+                    else:
+                        self.assertIsNone(view['pending'])
+                        self.assertEqual(view['errors'][work]['retryable'], bool(status))
                     with self.assertRaises(ValueError):
                         await act(reader, 'next', page=work)
                     if status:

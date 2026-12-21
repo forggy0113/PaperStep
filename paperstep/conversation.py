@@ -3,7 +3,7 @@ from copy import deepcopy
 import json
 
 from .issues import Issue
-from .teaching import QA
+from .teaching import QA, TEXT_QA
 
 
 class Conversation:
@@ -15,28 +15,33 @@ class Conversation:
         self._epoch = object()
         self._turns = []
 
-    def plan(self, *, page, step, question, focus, pages, sources, sizes, capacity, explicit=()):
+    def plan(self, *, page, step, question, focus, pages, sources, sizes, capacity, explicit=(), text_only=False):
         question = question.strip()
         scope = ('step', step) if step is not None else ('page', page)
-        turns = [(turn, refs) for key, turn, refs in self._turns if key == scope]
+        turns = [(turn, refs) for key, turn, refs in self._turns if key == scope and not text_only]
         while True:
             # Keep a turn and its original pages together. Prose alone cannot support a follow-up.
             related = [n for _, refs in turns for n in refs]
             selected = list(dict.fromkeys([*pages, *related]))
             history = [deepcopy(turn) for turn, _ in turns]
-            context = dict(current=page, question=question, focus=focus,
-                           sources=[sources[n] for n in selected], history=history)
-            images = sum(sizes[n][1] for n in selected)
+            if text_only:
+                context = dict(current=page, question=question, text_only=True,
+                               sources=[dict(page=n, fragments=sources[n]['fragments']) for n in selected])
+            else:
+                context = dict(current=page, question=question, focus=focus,
+                               sources=[sources[n] for n in selected], history=history)
+            image_pages = [] if text_only else selected
+            images = sum(sizes[n][1] for n in image_pages)
             content = [dict(type='text', text=json.dumps(context, ensure_ascii=False))]
-            content.extend(dict(type='image_url', image_url=dict(url='data:image/png;base64,')) for _ in selected)
+            content.extend(dict(type='image_url', image_url=dict(url='data:image/png;base64,')) for _ in image_pages)
             payload = len(json.dumps(content, ensure_ascii=False, separators=(',', ':')).encode()) - 2 + images
-            cap = capacity(QA, len(selected), payload, images)
+            cap = capacity(TEXT_QA if text_only else QA, len(image_pages), payload, images)
             if not cap['reason']:
-                preview = dict(question=question, pages=selected, history=history, **cap)
+                preview = dict(question=question, pages=selected, history=history, text_only=text_only, **cap)
                 return preview, content, (self._epoch, scope, question, (page, *explicit))
             if not history:
-                raise Issue('INPUT_CAPACITY', '追問與必要圖文超限：' + cap['reason'] + '，未送出',
-                            '請縮小提問範圍或核對原頁', retryable=False)
+                raise Issue('INPUT_CAPACITY', '追問與必要來源超限：' + cap['reason'] + '，未送出',
+                            '請減少指定頁數或核對原頁' if text_only else '可改用「精簡文字」重新預覽', retryable=False)
             turns.pop(0)
 
     def finish(self, ticket, answer, *, pair=None):

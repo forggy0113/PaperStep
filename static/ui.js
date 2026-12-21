@@ -2,6 +2,7 @@
 const $ = id => document.getElementById(id);
 const token = document.querySelector('meta[name="csrf-token"]').content;
 let view, page, step, busy = '', paused = false, imageRequest = 0;
+let budgetUpdate, latestBudget;
 
 const narrow = matchMedia('(max-width:760px)');
 let layout = 'reading', outlineVisible = true, immersive = false;
@@ -125,13 +126,26 @@ function diagnostic(e) {
   const stage = {PDF:'本機 PDF', 逐頁:'模型筆記', 地圖:'模型建圖'}[e.stage] || e.stage;
   return `${stage}${where} · ${e.code}｜${e.message}。${e.action}。${e.retryable ? '可手動再試' : '不可直接重試'}`;
 }
+function syncBudget(target, snapshot) {
+  const {limit, unlimited, budget_revision, pending_billable, next_action, eta} = snapshot;
+  const used = Math.max(snapshot.used, target.used);
+  // A budget edit can arrive before the work it describes. Apply capacity only to that exact task.
+  if (target.revision === snapshot.revision && target.pending === snapshot.pending && target.pending_lesson === snapshot.pending_lesson) {
+    Object.assign(target, {pending_billable, next_action, eta});
+  }
+  Object.assign(target, {limit, unlimited, budget_revision, used, needs_allow:!unlimited && used >= limit});
+}
 async function post(path, args = {}) {
   const headers = {'X-Reader': token};
+  const budget = latestBudget, revision = path === 'budget' ? view.budget_revision : view?.revision;
+  if (['batch', 'retry', 'next', 'lesson', 'ask'].includes(path)) args.budget_revision = view.budget_revision;
   if (path === 'replace') headers['X-Revision'] = view.revision;
   const res = await fetch('/' + path, {method: 'POST', headers,
-    body: args instanceof File ? args : JSON.stringify({...args, revision:view?.revision})});
+    body: args instanceof File ? args : JSON.stringify({...args, revision})});
   if (res.ok && path === 'image') return res.blob();
   const data = await res.json().catch(() => undefined);
+  // A slow response must not restore a budget changed while that request was in flight.
+  if (data?.budget_revision && budget !== latestBudget && data.budget_revision !== latestBudget.budget_revision) syncBudget(data, latestBudget);
   // A failed answer can still consume a call and rotate the document revision.
   if ((path === 'ask' || path === 'clear') && data?.revision) {
     const {revision, used, limit, needs_allow, pending_billable, next_action, eta} = data;
@@ -152,8 +166,22 @@ function add(parent, tag, text, action) {
 function omitted(data) {
   return data?.omitted ? `已略過 ${data.omitted} 筆無法與 PDF 原文核對的模型引文，未略過原頁。已保留有效引文，已隱藏無法逐句核對的說法。` : '';
 }
+function sourceBox(parent) {
+  const box = add(parent, 'details', '');
+  box.className = 'sources';
+  add(box, 'summary', '核對來源');
+  return box;
+}
+function showSources(parent, citations, visuals = []) {
+  const box = sourceBox(parent);
+  for (const source of citations) cite(box, source);
+  for (const image of visuals) {
+    add(box, 'button', `核對 PDF 第 ${image.page} 頁`, () => { select(image.page); openSource(); });
+    add(box, 'p', image.location);
+  }
+}
 function cite(parent, {page:n, quote}) {
-  add(parent, 'button', `查看 PDF 第 ${n} 頁 ↗`, () => { select(n); openSource(); });
+  add(parent, 'button', `核對 PDF 第 ${n} 頁`, () => { select(n); openSource(); });
   add(parent, 'blockquote', quote);
 }
 let manual, routeRequest = 0;
@@ -202,7 +230,9 @@ function routeButtons(container, steps) {
   });
 }
 function topic(i) { return view.paths.steps[i - 1]; }
-function pending() { return view.next_action !== null || view.generating.length > 0; }
+function pending() {
+  return !view.page_blocked && (view.page_retry !== null || view.next_action !== null || view.generating.length > 0);
+}
 function lessonState(i) {
   if (view.lessons[i]?.omitted) return '｜引文缺口';
   if (view.lessons[i]) return '';
@@ -214,16 +244,25 @@ function estimate(seconds) {
   const s = Math.ceil(seconds), minutes = Math.floor(s / 60);
   return `預計剩餘約 ${minutes ? minutes + ' 分 ' : ''}${s % 60} 秒`;
 }
-function overviewIncomplete(overview) {
-  return overview && (overview.gaps.length || overview.omitted || overview.missing_core || !overview.difficulty || !overview.limits);
+let retrying = null;
+function retryStatus(n) {
+  return `正在重試 · ${workName(n)} · 第 ${view.attempts[n] + 1}/3 次請求（上次：${view.errors[n].code}）`;
 }
-function draw(retry = null) {
+function draw() {
+  const retry = retrying;
   const steps = route()?.ids || [];
   const done = Object.keys(view.evidence).length;
-  const errors = Object.keys(view.errors).map(Number);
+  const errors = Object.keys(view.errors).map(Number).filter(n => n !== retry);
   const missed = errors.filter(n => n > 0).length;
   const readOnly = !view.consented || !!view.cache_error;
-  $('usage').textContent = $('askUsage').textContent = readOnly ? `本機只讀 · 已用 ${view.used} 次` : `模型請求 ${view.used} / ${view.limit} 次`;
+  $('usage').textContent = $('askUsage').textContent = readOnly ? `本機只讀 · 已用 ${view.used} 次`
+    : view.unlimited ? `無限制模式 · 已用 ${view.used} 次` : `模型請求 ${view.used} / ${view.limit} 次`;
+  $('liveBudget').hidden = readOnly;
+  const limit = $('liveLimit');
+  if (!limit.dataset.dirty) limit.value = view.limit;
+  limit.disabled = $('applyLimit').disabled = $('toggleUnlimited').disabled = !!budgetUpdate || clearing || !!busy && busy !== 'analysis';
+  $('toggleUnlimited').setAttribute('aria-pressed', String(view.unlimited));
+  $('toggleUnlimited').textContent = view.unlimited ? `關閉無限制模式（恢復 ${view.limit} 次上限）` : '開啟無限制模式';
   $('authorize').hidden = view.consented;
   $('purgeResults').disabled = !!busy || clearing;
   if (view.cache_error) $('notice').textContent = view.cache_error;
@@ -234,17 +273,17 @@ function draw(retry = null) {
   const ready = lessons.length - missing - lessonGaps;
   const failed = Object.keys(view.lesson_errors).length;
   const total = view.paths?.steps.length || 0;
-  const group = view.groups[view.pending];
-  const current = view.generating.length ? `生成教學 · 步驟 ID ${view.generating.join('、')}`
+  const group = view.groups[view.page_retry ?? view.pending];
+  const current = view.page_retry !== null ? `重試${workName(view.page_retry)}`
+    : view.generating.length ? `生成教學 · 步驟 ID ${view.generating.join('、')}`
     : view.pending_lesson ? `預生成教學 · 步驟 ID ${view.pending_lesson}` : workName(view.pending);
   const groupErrors = errors.filter(n => view.groups[n]);
   const waiting = busy === 'analysis' || busy === 'watch';
-  const groups = Object.values(view.groups);
-  const incomplete = groups.filter(g => overviewIncomplete(g.overview)).length;
-  const partial = overviewIncomplete(view.overview);
-  let status = missed || partial || incomplete || view.errors[0] || failed || missing || noteGaps || lessonGaps
+  const fallbacks = Object.values(view.groups).filter(g => g.overview?.fallback).length;
+  const partial = missed || view.overview?.gaps.length || view.overview?.omitted || fallbacks;
+  let status = partial || view.errors[0] || failed || missing || noteGaps || lessonGaps
     ? '部分成功' : '全部完成';
-  if (retry !== null) status = `重試中 · ${workName(retry)}`;
+  if (retry !== null) status = (paused ? '正在暫停 · ' : '') + retryStatus(retry);
   else if (busy === 'retryLesson') status = '重試教學中';
   else if (pending()) status = `${waiting ? paused ? '正在暫停' : '分析中' : readOnly ? '本機只讀' : '已暫停'} · ${waiting ? '' : '下一項：'}${current}`;
   else if (groupErrors.length) status = '整合未完成，沒有地圖';
@@ -272,10 +311,8 @@ function draw(retry = null) {
     status += total ? ` · 本階段已處理教學 ${bar.value}/${bar.max} 步` : ` · 本階段已處理 ${bar.value}/${bar.max} ${unit}`;
   }
   counts.push(`已取得筆記 ${done}/${view.count} 頁`);
-  if (groups.length) {
-    const complete = groups.filter(g => g.overview).length;
-    counts.push(`逐頁與整合成功 ${complete - incomplete} 組、概覽不完整 ${incomplete} 組、失敗 ${groupErrors.length} 組、待處理 ${groups.length - complete - groupErrors.length} 組`);
-  }
+  if (fallbacks) counts.push(`整合備援 ${fallbacks} 組（沿用原筆記與引文，未生成該組摘要）`);
+  if (view.overview?.omitted) counts.push('部分概覽內容未通過核對');
   if (noteGaps) counts.push(`筆記引文缺口 ${noteGaps} 頁`);
   if (lessonGaps) counts.push(`教學引文缺口 ${lessonGaps} 步`);
   if (missed) counts.push(`失敗 ${missed} 頁`);
@@ -285,9 +322,10 @@ function draw(retry = null) {
   $('progress').textContent = `${status} · 全篇筆記成功 ${done - noteGaps}/${view.count} 頁`;
   $('counts').textContent = counts.join(' · ');
   $('replace').disabled = clearing || !!busy && busy !== 'qa';
-  $('resume').hidden = readOnly || !pending();
+  $('resume').hidden = readOnly || (!pending() && retry === null);
   $('resume').textContent = busy === 'analysis' ? (paused ? '正在暫停…' : '暫停後續批次') : '繼續分析';
   $('resume').disabled = !!busy && (busy !== 'analysis' || paused);
+  $('retryCost').hidden = $('resume').hidden || waiting || (view.page_retry === null && view.pending === null);
   if (step) {
     const data = view.lessons[step], error = view.lesson_errors[step];
     $('lessonStatus').textContent = error ? `教學失敗 · ${diagnostic(error)}`
@@ -297,9 +335,14 @@ function draw(retry = null) {
       : busy || !pending() ? '本步尚未生成。可先讀其他已完成的步驟。'
       : '本步尚未生成。按「繼續分析」處理剩餘教學，每步 1 次。';
   }
-  $('report').querySelector('summary').textContent = '逐頁結果與重試' + (errors.length ? ` · ${errors.length} 項失敗` : '');
+  $('report').querySelector('summary').textContent = '逐頁筆記' + (errors.length ? ` · ${errors.length} 項失敗` : '');
+  const retries = errors.filter(n => view.errors[n].retryable);
+  $('analysisRetryHint').hidden = !retries.some(n => n < 0);
+  $('pageRetryHint').hidden = !retries.some(n => n > 0);
+  $('mapRetryHint').hidden = !retries.includes(0);
+  $('resumeRetryHint').hidden = !retries.length;
   if ($('report').open) report();
-  const error = view.errors[-1];
+  const error = retry !== -1 && view.errors[-1];
   $('wholeError').hidden = !error && !groupErrors.length;
   $('wholeError').textContent = error ? `逐頁分析未完成（${view.estimate.pages} 頁）· ${diagnostic(error)}` : '';
   for (const n of groupErrors) add($('wholeError'), 'p', `${workName(n)}失敗，後續整合與建圖受阻 · ${diagnostic(view.errors[n])}`);
@@ -308,8 +351,7 @@ function draw(retry = null) {
       add($('wholeError'), 'span', ` 本機預檢 · 第 ${gap.page} 頁未納入分析 · ${gap.code}｜${gap.message}。`);
     }
   }
-  const workload = groups.length ? `逐頁與整合 ${groups.length} 次` : '逐頁分析 1 次';
-  $('workload').textContent = view.estimate.hits ? `本機命中 ${view.estimate.hits} 項 · 尚需 ${remaining(view.estimate)}（不含重試與追問）` : total ? `${workload}、建圖 1 次、教學 ${total} 次，預估 ${view.estimate.max_calls} 次（不含重試與追問）` : '';
+  $('workload').textContent = view.estimate.hits ? `尚需 ${remaining(view.estimate)}（含已知自動重試，不含新失敗與追問）` : total ? `預估 ${view.estimate.max_calls} 次（不含重試與追問）` : '';
   const overview = view.overview;
   if ($('overview').hidden !== !overview) {
     $('overview').hidden = !overview;
@@ -317,12 +359,12 @@ function draw(retry = null) {
     $('overviewPages').replaceChildren();
     if (overview) showOverview(overview);
   }
-  $('overviewTitle').textContent = overview ? `${partial ? '部分概覽' : '全篇概覽'} · AI 整理與原文核對` : '';
+  $('overviewTitle').textContent = overview?.fallback ? '原始筆記備援 · 無全篇整合摘要'
+    : overview ? `${partial ? '部分概覽' : '全篇概覽'} · AI 整理與原文核對` : '';
   $('overviewText').textContent = overview ? `合讀 PDF 第 ${overview.pages.join('、')} 頁。` +
-    (missed ? '部分頁面證據缺失。' : '') +
-    (overview.omitted ? `已排除 ${overview.omitted} 項引文或來源無效的說法。` : '') : '';
+    (missed ? '部分頁面證據缺失。' : '') + (overview.omitted ? '部分概覽內容未通過核對，已隱藏。' : '') : '';
   $('mapTitle').textContent = view.paths ? `閱讀地圖 · ${manual ? '手選' : '推薦核心'} ${steps.length} 步${missed ? '（不含失敗頁）' : ''}`
-    : view.errors[0] ? '模型建圖失敗 · 仍可讀成功頁筆記' : '尚無閱讀地圖';
+    : retry === 0 ? '正在重試建立地圖' : view.errors[0] ? '模型建圖失敗 · 仍可讀成功頁筆記' : '尚無閱讀地圖';
   $('reason').textContent = view.paths ? `排序理由：${route().reason}` : '選項只在本機變更。建圖成功後才會套用，不會改寫逐頁筆記或自動重試。';
   $('pricing').hidden = !view.paths;
   $('routeWarning').textContent = view.paths?.warnings.join(' ') || '';
@@ -341,8 +383,13 @@ function draw(retry = null) {
   const optional = route()?.optional || [];
   $('extras').hidden = !optional.length;
   routeButtons($('optional'), optional);
-  $('prev').disabled = !page || page <= 1;
-  $('following').disabled = !page || page >= view.count;
+  $('notePrev').disabled = $('prev').disabled = !page || page <= 1;
+  $('noteNext').disabled = $('following').disabled = (page || 1) >= view.count;
+  $('notePage').textContent = `${page || 1} / ${view.count}`;
+  const noteFailed = view.errors[page] || view.estimate.errors[page] || errors.some(n =>
+    n === -1 || view.groups[n]?.level === 0 && view.groups[n].pages.includes(page));
+  $('noteState').textContent = !readingPage || view.evidence[page] ? ''
+    : noteFailed ? '本頁筆記未取得' : '本頁筆記尚未完成';
   if (questionPlan && questionPlan.revision !== view.revision) resetQuestion();
   $('ask').disabled = readOnly || clearing || !!busy || !view.evidence[page];
   $('clearChat').disabled = readOnly || clearing || !!busy && busy !== 'qa';
@@ -375,45 +422,52 @@ function showCritique(parent, review, claim, citations) {
       test:'驗證方法', expected:'預期觀察', refutation:'足以推翻判斷的條件', verdict:'AI 判斷'})) {
     add(box, 'h3', title);
     add(box, 'p', key === 'author' ? claim : review[key]);
-    if (key === 'author') for (const {page:n, quote} of citations) {
-      add(box, 'button', `核對 PDF 第 ${n} 頁`, () => { select(n); openSource(); });
-      add(box, 'p', quote);
-    }
+    if (key === 'author') showSources(box, citations);
   }
 }
 function showOverview(overview, box = $('overviewPages')) {
   const preflight = overview.gaps.filter(n => view.estimate.errors[n]);
   if (preflight.length) add(box, 'p', `未涵蓋預檢缺頁：PDF 第 ${preflight.join('、')} 頁。`);
   if (overview.note_gaps.length) add(box, 'p', `合讀時模型筆記缺證：PDF 第 ${overview.note_gaps.join('、')} 頁。`);
+  const sources = sourceBox(box);
   function link(n) {
-    add(box, 'button', `核對 PDF 第 ${n} 頁`, event => {
+    add(sources, 'button', `核對 PDF 第 ${n} 頁`, event => {
       select(n);
       $('notes').open = true;
       event.currentTarget.scrollIntoView({block:'nearest'});
       openSource();
     }).dataset.page = n;
   }
+  if (overview.fallback) {
+    add(box, 'p', `整合 ${overview.fallback} 已達三次上限，不再重送。保留兩側已核對的逐頁筆記與引文，未生成該組摘要。`);
+    for (const n of overview.pages) link(n);
+  }
   for (const [key, title] of Object.entries({question:'研究問題', difficulty:'既有困難', method:'方法', result:'結果', limits:'界線'})) {
     const claim = overview[key];
+    if (!claim) continue;
     add(box, 'h3', title);
-    add(box, 'p', claim?.text || '缺證，無法判定。');
-    for (const ref of claim?.citations || []) {
+    add(box, 'p', claim.text);
+    add(sources, 'h3', title);
+    for (const ref of claim.citations) {
       link(ref.page);
-      add(box, 'blockquote', ref.quote);
+      add(sources, 'blockquote', ref.quote);
     }
   }
   for (const image of overview.visuals) {
     add(box, 'h3', `圖表解讀 · ${image.clarity}（非逐字引文）`);
     add(box, 'p', `${image.location} · ${image.units}：${image.reading}`);
+    add(sources, 'h3', image.location);
     link(image.page);
   }
+  if (sources.childElementCount > 1) box.append(sources);
+  else sources.remove();
   const target = overview[overview.critique?.target];
-  showCritique(box, overview.critique, target?.text, target?.citations);
+  if (target) showCritique(box, overview.critique, target.text, target.citations);
 }
 function report() {
   const items = $('items');
   // Only a page/group/map attempt changes the report. Keep open groups and focused links alive.
-  const version = JSON.stringify([view.attempts, view.errors, Object.keys(view.groups)]);
+  const version = JSON.stringify([view.attempts, view.errors, Object.keys(view.groups), retrying]);
   if (items.childElementCount && items.dataset.version === version) {
     for (const button of items.querySelectorAll('.retry')) button.disabled = !view.consented || !!view.cache_error || !!busy;
     return;
@@ -424,15 +478,13 @@ function report() {
   for (const key of Object.keys({...view.groups, ...view.attempts})) {
     const n = Number(key), count = view.attempts[n], error = view.errors[n];
     const group = view.groups[n];
+    if (n <= 0 && !error && !group?.overview) continue;
     const row = rows.get(key) || add(items, 'div', '');
     rows.delete(key);
     row.dataset.work = key;
-    const blocked = group?.children.some(k => !view.groups[k].overview);
-    const active = busy === 'analysis' && n === view.pending;
-    const state = JSON.stringify([count, error, !!group?.overview, blocked, active]);
+    const state = JSON.stringify([count, error, !!group?.overview, n === retrying]);
     if (row.dataset.state === state) {
-      const retry = row.querySelector('.retry');
-      if (retry) retry.disabled = !view.consented || !!view.cache_error || !!busy;
+      for (const retry of row.querySelectorAll('.retry')) retry.disabled = !view.consented || !!view.cache_error || !!busy;
       continue;
     }
     row.dataset.state = state;
@@ -441,32 +493,27 @@ function report() {
       if (!row.firstChild) add(row, 'button', `第 ${n} 頁`, () => { select(n); openSource(); });
       while (row.lastChild !== row.firstChild) row.lastChild.remove();
     } else row.replaceChildren();
-    row.className = error ? 'row error' : 'row';
-    if (group) {
-      if (group.overview) {
-        const details = add(row, 'details', '');
-        const gap = overviewIncomplete(group.overview);
-        add(details, 'summary', `${workName(n)} · ${gap ? '概覽不完整' : '成功'} · 嘗試 ${count} 次`);
-        if (gap) {
-          const o = group.overview;
-          const missing = ['question', 'difficulty', 'method', 'result', 'limits'].flatMap((key, i) =>
-            o[key] ? [] : [['研究問題', '既有困難', '方法', '結果', '界線'][i]]);
-          add(details, 'p', [missing.length && `缺少：${missing.join('、')}`, o.omitted && `略過 ${o.omitted} 項無效內容`,
-            o.gaps.length && `缺口：第 ${o.gaps.join('、')} 頁`, '這不是請求失敗；整合仍需核對兩側證據。'].filter(Boolean).join('。'));
-        }
-        showOverview(group.overview, details);
-        continue;
-      }
-      add(row, 'span', workName(n) + (error ? '' : active ? ' · 處理中' : blocked ? ' · 待下層完成' : ' · 待處理'));
-      if (!error) continue;
+    row.className = error && n !== retrying ? 'row error' : 'row';
+    if (n === retrying) {
+      add(row, 'span', retryStatus(n));
+      continue;
     }
-    const result = error ? diagnostic(error) : n === -1 ? '合讀回覆已收到' : !n ? '模型建圖成功'
-      : view.evidence[n]?.omitted ? `筆記引文缺口 · ${omitted(view.evidence[n])}` : '模型筆記成功';
-    add(row, 'span', `${result} · 嘗試 ${count} 次`);
+    if (!error) {
+      if (group) {
+        const details = add(row, 'details', '');
+        add(details, 'summary', `第 ${group.pages.join('、')} 頁${group.overview.fallback ? '原始筆記備援' : '重點'}`);
+        showOverview(group.overview, details);
+        if (details.childElementCount === 1) row.remove();
+      } else if (view.evidence[n]?.omitted) add(row, 'span', '僅保留原文引文');
+      continue;
+    }
+    if (group) add(row, 'span', `${workName(n)}失敗`);
+    add(row, 'span', diagnostic(error));
     if (error?.retryable) {
-      const retry = add(row, 'button', n ? `重試${workName(n)}` : '重建地圖', () => run(n));
-      retry.className = 'retry';
-      retry.disabled = !view.consented || !!view.cache_error || !!busy;
+      const label = n ? `重試並繼續分析 · ${workName(n)}` : '重建地圖並繼續分析';
+      add(row, 'button', label, () => run(n, true)).className = 'retry';
+      if (n) add(row, 'button', `只重試${workName(n)}`, () => run(n)).className = 'retry';
+      for (const retry of row.querySelectorAll('.retry')) retry.disabled = !view.consented || !!view.cache_error || !!busy;
     }
   }
   for (const row of rows.values()) row.remove();
@@ -502,12 +549,10 @@ function showLesson(keepOpen = false) {
       showCritique($('lessonReview'), data.critique, data.author, data.citations);
       for (const image of data.visuals) {
         add($('visuals'), 'p', `AI 圖表解讀 · ${image.clarity} · ${image.location} · ${image.units}：${image.reading}`);
-        add($('visuals'), 'button', `核對 PDF 第 ${image.page} 頁`, () => { select(image.page); openSource(); });
       }
     }
     $('anchor').replaceChildren();
-    $('evidence').replaceChildren();
-    data.citations.forEach((source, i) => cite(i && !data.omitted ? $('evidence') : $('anchor'), source));
+    showSources($('anchor'), data.citations, data.omitted ? [] : data.visuals);
   }
   $('lesson').hidden = !data;
   const advanced = $('level').value === 'advanced';
@@ -527,14 +572,17 @@ function showNotes(keepOpen) {
   $('notes').open = !step || keepOpen && $('notes').open;
   box.replaceChildren();
   if (!note) return;
-  if (note.omitted) add(box, 'p', omitted(note));
-  $('notes').querySelector('summary').textContent = `第 ${page} 頁 · AI 證據筆記與原文（難度 ${note.difficulty}/3）`;
-  for (const [key, title] of Object.entries({question:'研究問題', motivation:'動機', mechanism:'機制與結果',
-                                          figures:'圖表', conditions:'條件', limits:'限制'})) {
-    add(box, 'h3', title);
-    add(box, 'p', note[key]);
+  $('notes').querySelector('summary').textContent = note.omitted ? `第 ${page} 頁 · 僅保留原文引文`
+    : `第 ${page} 頁 · AI 證據筆記與原文（難度 ${note.difficulty}/3）`;
+  if (!note.omitted) {
+    for (const [key, title] of Object.entries({question:'研究問題', motivation:'動機', mechanism:'機制與結果',
+                                            figures:'圖表', conditions:'條件', limits:'限制'})) {
+      add(box, 'h3', title);
+      add(box, 'p', note[key]);
+    }
   }
-  for (const quote of note.quotes) cite(box, {page, quote});
+  const sources = sourceBox(box);
+  for (const quote of note.quotes) cite(sources, {page, quote});
 }
 function clearImage() {
   imageRequest++;
@@ -572,12 +620,20 @@ async function select(n, explicit = true) {
     if (request === imageRequest) $('missing').textContent = '本頁尚無圖片，請查看逐頁結果。';
   }
 }
+function turnNote(delta) {
+  $('card').prepend($('notes'));
+  select((page || 1) + delta);
+  $('notes').open = true;
+}
+$('notePrev').onclick = () => turnNote(-1);
+$('noteNext').onclick = () => turnNote(1);
 $('prev').onclick = () => select(page - 1);
-$('following').onclick = () => select(page + 1);
+$('following').onclick = () => select((page || 1) + 1);
 $('zoom').onclick = () => { $('zoom').textContent = $('image').classList.toggle('large') ? '縮小' : '放大'; };
 
 // Previewing the route (including reload) never initiates paid work.
 function preview(id = route()?.ids[0]) {
+  $('topic').after($('notes'));
   step = id;
   resetQuestion();
   showLesson();
@@ -657,12 +713,13 @@ async function preflight(file) {
       readingPage = false;
       resetRoute();
       resetQuestion();
+      $('textOnly').checked = false;
       clearImage();
       showLesson();
       $('switchNotice').hidden = true;
       $('report').open = false;
       $('overview').hidden = true;
-      for (const key of ['overviewTitle', 'overviewText', 'overviewPages', ...lessonFields, 'result', 'conclusion', 'purpose', 'visuals', 'lessonReview', 'folio', 'items', 'answer', 'extract', 'anchor', 'evidence', 'usage',
+      for (const key of ['overviewTitle', 'overviewText', 'overviewPages', ...lessonFields, 'result', 'conclusion', 'purpose', 'visuals', 'lessonReview', 'folio', 'items', 'answer', 'extract', 'anchor', 'usage',
                          'step', 'focus', 'hurdle', 'requires', 'lessonStatus', 'retryLesson', 'next']) {
         $(key).replaceChildren();
       }
@@ -682,17 +739,18 @@ async function preflight(file) {
     $('localErrors').replaceChildren();
     for (const error of Object.values(e.errors)) add($('localErrors'), 'p', diagnostic(error));
     let plan = view.overview ? `沿用已快取的${view.overview.pages.length === 1 ? '單頁' : '多頁'}概覽`
-      : '逐頁分析或整合未完成，不自動重送';
+      : '逐頁分析或整合未完成';
+    if (view.overview?.fallback) plan = '沿用已核對筆記與引文，未生成全篇整合摘要';
     if (e.pages === 1 && !Object.keys(view.groups).length) {
-      if (!view.overview) plan = view.attempts[-1] ? '單頁分析未完成，不自動重送' : '逐頁分析 1 次（含概覽）';
+      if (!view.overview) plan = view.attempts[-1] ? '單頁分析未完成' : '逐頁分析 1 次（含概覽）';
       add($('capacity'), 'span', `本頁 ${e.request_bytes} 位元組，輸入約 ${e.tokens}、輸出預留 ${e.reserve} tokens。`);
     } else if (!view.overview && Object.keys(view.groups).length) {
       const levels = [], unread = [], blocked = new Set();
       const details = add($('capacity'), 'details', '');
       add(details, 'summary', '查看各頁估算');
       for (const [n, g] of Object.entries(view.groups)) {
-        // Like Reader._estimate_remaining, visit children first; failed branches require manual retry.
-        if (view.errors[n] || g.children.some(child => blocked.has(child))) {
+        // Like Reader._estimate_remaining, count retries separately from new work.
+        if ((view.errors[n] && !e.retries[n]) || g.children.some(child => blocked.has(child))) {
           blocked.add(Number(n));
           continue;
         }
@@ -710,8 +768,17 @@ async function preflight(file) {
     $('estimate').textContent = e.pages
       ? `${plan}＋建圖 1 次＋不重複概念教學 1–32 次。全部成功預估 ${e.min_calls}–${e.max_calls} 次模型請求（不含重試與追問）`
       : '沒有可分析的頁面，請另選 PDF。';
-    $('limit').value = $('limit').defaultValue;
-    if (e.pages && (view.used || e.hits)) $('estimate').textContent = `${plan}。未完成工作預估 ${remaining(e)}（未建圖時按 1–32 個概念估計；不含手動重試與追問）。`;
+    $('limit').value = view.limit;
+    $('unlimited').checked = false;
+    delete $('liveLimit').dataset.dirty;
+    if (e.pages && (view.used || e.hits)) $('estimate').textContent = `${plan}。未完成工作預估 ${remaining(e)}（未建圖時按 1–32 個概念估計；含已知自動重試，不含新失敗與追問）。`;
+    for (const [n, count] of Object.entries(e.retries)) {
+      add($('estimate'), 'span', ` ${workName(Number(n))}：${view.errors[n].code}，同意並開始後會自動重試，剩餘最多 ${count} 次。`);
+    }
+    for (const g of Object.values(view.groups)) {
+      if (g.overview?.fallback) add($('estimate'), 'span', ` 第 ${g.pages.join('、')} 頁整合 ${g.overview.fallback} 已達三次上限，不再重送該組；備援沿用原筆記與引文。`);
+    }
+    if (mustPause()) add($('estimate'), 'span', ' 存在不可自動重試的錯誤；同意後先暫停，不自動送出後續工作。');
     if (view.cache_error) add($('localErrors'), 'p', view.cache_error);
     $('approve').disabled = !e.pages || !!view.cache_error;
     $('readCache').hidden = !e.hits && !Object.keys(view.errors).length;
@@ -757,25 +824,60 @@ $('decline').onclick = () => {
   $('picker').hidden = false;
   $('file').focus();
 };
+function mustPause() {
+  return view.page_blocked || Object.entries(view.errors).some(([n, error]) => Number(n) <= 0 && !error.retryable);
+}
+function confirmUnlimited() {
+  return confirm('開啟無限制模式後，本篇所有模型請求都不再詢問超額費用，可能產生額外費用。每頁分析含首次仍最多 3 次。關閉後恢復原上限，已用次數不歸零。確定開啟？');
+}
+$('unlimited').onchange = () => {
+  if ($('unlimited').checked && !confirmUnlimited()) $('unlimited').checked = false;
+};
+async function changeBudget(args) {
+  if (budgetUpdate || clearing || busy && busy !== 'analysis' || !view.consented) return;
+  if (args.unlimited && !confirmUnlimited()) return;
+  if (!busy) busy = 'budget';
+  budgetUpdate = post('budget', args).then(data => {
+    latestBudget = data;
+    syncBudget(view, data);
+    if (view.needs_allow) paused = true;
+    if ('limit' in args) delete $('liveLimit').dataset.dirty;
+  }).catch(() => {
+    paused = true;
+    $('notice').textContent = '無法確認額度變更，請重新整理確認狀態。';
+  });
+  draw();
+  await budgetUpdate;
+  budgetUpdate = null;
+  if (busy === 'budget') busy = '';
+  draw();
+}
+$('liveLimit').oninput = () => { $('liveLimit').dataset.dirty = '1'; };
+$('applyLimit').onclick = () => {
+  if ($('liveLimit').reportValidity()) changeBudget({limit:$('liveLimit').valueAsNumber});
+};
+$('toggleUnlimited').onclick = () => changeBudget({unlimited:!view.unlimited, confirm:!view.unlimited});
 $('approve').onclick = async () => {
   if (busy || !view.estimate?.pages || !$('limit').reportValidity()) return;
   busy = 'consent';
-  $('approve').disabled = $('decline').disabled = $('limit').disabled = true;
+  paused = false;
+  $('approve').disabled = $('decline').disabled = $('limit').disabled = $('unlimited').disabled = true;
   try {
-    view = await post('consent', {limit:$('limit').valueAsNumber});
+    const unlimited = $('unlimited').checked;
+    view = await post('consent', {limit:$('limit').valueAsNumber, unlimited, confirm:unlimited});
   } catch {
     $('notice').textContent = '無法確認預算，請重新整理確認狀態。';
     return;
   } finally {
     busy = '';
-    $('approve').disabled = $('decline').disabled = $('limit').disabled = false;
+    $('approve').disabled = $('decline').disabled = $('limit').disabled = $('unlimited').disabled = false;
   }
   $('budget').hidden = $('start').hidden = true;
   $('picker').hidden = $('desk').hidden = false;
   arrange();
   $('guide').scrollTop = 0;
   $('guide').focus();
-  if (Object.values(view.errors).some(error => error.code === 'HTTP_413')) preview();
+  if (paused || mustPause()) preview();
   else run();
 };
 // Poll only during a live teaching batch. Its response always wins over late snapshots.
@@ -791,16 +893,20 @@ async function watchLessons(signal) {
     reflow(() => { draw(); showLesson(true); });
   } while (view.generating.length);
 }
-async function run(retry = null) {
+async function run(retry = null, resume = retry === null) {
   if (busy || !view.consented) return;
   busy = 'analysis';
   paused = false;
   try {
     $('notice').textContent = '';
-    while (!paused && (retry !== null || pending())) {
+    while (!paused && view.consented && !view.cache_error && (retry !== null || pending())) {
+      if (budgetUpdate) await budgetUpdate;
+      if (paused) break;
+      retry ??= view.page_retry;
       const n = retry ?? view.pending, id = view.pending_lesson;
       const action = retry === null ? view.next_action : 'retry';
-      reflow(() => draw(retry));
+      retrying = retry;
+      reflow(draw);
       if (retry === null && !view.pending_billable) {
         view = await post(action, n === null ? {step:id} : {page:n});
         if (n === null) reflow(() => showLesson(true));
@@ -811,8 +917,11 @@ async function run(retry = null) {
       if (allow === null || paused) break;
       let approval;
       if (n) {
+        const budget = view.budget_revision;
         const repair = await post('prepare', {page:n, retry:retry !== null});
+        if (budgetUpdate) await budgetUpdate;
         if (paused) break;
+        if (budget !== view.budget_revision) continue;
         if (repair.approval) {
           const target = `${view.estimate.destination} · ${view.estimate.model}`;
           if (!confirm(`第 ${n} 頁原未通過預檢。已補回全文 ${repair.text_chars} 字元及整頁圖（編碼 ${repair.image_base64_chars} 字元）。\n本機估算 ${repair.request_bytes} 位元組、輸入 ${repair.tokens}、輸出預留 ${repair.reserve} tokens。\n是否同意傳給 ${target} 並自付 1 次請求費用？成功後此頁可用於建圖、教學及追問，後續請求另行計次。`)) break;
@@ -828,6 +937,7 @@ async function run(retry = null) {
             Object.keys(view.evidence).length !== Object.keys(next.evidence).length)) resetQuestion();
         view = next;
       } finally {
+        retrying = null;
         if (watch) watch.abort();
       }
       if (n === null) reflow(() => showLesson(true));
@@ -839,12 +949,21 @@ async function run(retry = null) {
           reflow(() => { draw(); showLesson(); });
         } else reflow(preview);
       }
-      if (view.stopped) break;
+      // Each attempt goes back through pause, budget, preparation and revision checks.
+      if (!resume) break;
+      if (view.errors[n]) {
+        if (view.page_retry !== n) break;
+      } else if (retry !== null) {
+        if (view.needs_allow && n > 0) break;
+        if (view.groups[n]?.pages.some(p => !view.groups[n].level && view.errors[p])) break;
+      } else if (view.stopped) break;
       retry = null;
     }
   } catch (e) {
     $('notice').textContent = e.message.startsWith('上傳') ? e.message : '操作未完成。請確認 PDF-MCP 和終端機狀態；連線中斷請重新整理。';
   } finally {
+    if (budgetUpdate) await budgetUpdate;
+    retrying = null;
     busy = '';
     reflow(!readingPage && !step && !view.evidence[page] ? preview : draw);
   }
@@ -870,7 +989,7 @@ function resetQuestion() {
   $('questionPreview').replaceChildren();
   $('answer').replaceChildren();
 }
-$('question').oninput = resetQuestion;
+$('question').oninput = $('textOnly').onchange = resetQuestion;
 $('clearChat').onclick = async () => {
   if (clearing || busy && busy !== 'qa') return;
   resetQuestion();
@@ -897,7 +1016,7 @@ $('ask').onclick = () => {
   const send = !!questionPlan;
   const allow = send && permission(`追問 · 第 ${page} 頁`);
   if (allow === null) return;
-  const args = {page, step, question, allow, approval:questionPlan?.approval};
+  const args = {page, step, question, allow, text_only:$('textOnly').checked, approval:questionPlan?.approval};
   resetQuestion();
   busy = 'qa';
   draw();
@@ -917,9 +1036,11 @@ async function questionRequest(args, send) {
       const plan = await post('preview', args);
       if (!box.isConnected) return;
       questionPlan = {...plan, revision:view.revision};
+      const pages = `PDF 第 ${plan.pages.join('、')} 頁`;
       box.textContent = `本次問題：${plan.question}
-全文、整頁圖與筆記：PDF 第 ${plan.pages.join('、')} 頁。`;
-      add(box, 'p', `近期對話 ${plan.history.length} 輪（只供釐清，不是證據）`);
+` + (plan.text_only
+        ? `精簡文字：只傳問題與${pages}原文及頁序。不傳圖片、筆記或近期對話，不能判讀圖像。`
+        : `全文、整頁圖與筆記：${pages}。近期對話 ${plan.history.length} 輪（只供釐清，不是證據）`);
       for (const {question, answer, pair} of plan.history) {
         add(box, 'h3', question);
         if (pair) add(box, 'p', `前次對照：PDF 第 ${pair.join('、')} 頁`);
@@ -936,7 +1057,7 @@ AI 推論：${answer.inference}`);
     if (!answer) box.textContent = '目前的引文不足以回答這個問題，無法判定。';
     else {
       answerPage = args.page;
-      add(box, 'h3', `第 ${args.page} 頁追問`);
+      add(box, 'h3', `第 ${args.page} 頁追問${args.text_only ? ' · 精簡文字（未附圖）' : ''}`);
       add(box, 'p', args.question);
       if (answer.omitted) add(box, 'p', omitted(answer));
       else {
@@ -948,10 +1069,9 @@ AI 推論：${answer.inference}`);
         add(box, 'p', answer.inference);
         for (const image of answer.visuals) {
           add(box, 'p', `AI 圖表解讀 · ${image.clarity} · ${image.location} · ${image.units}：${image.reading}`);
-          add(box, 'button', `核對 PDF 第 ${image.page} 頁`, () => { select(image.page); openSource(); });
         }
       }
-      for (const source of answer.citations) cite(box, source);
+      showSources(box, answer.citations, answer.omitted ? [] : answer.visuals);
     }
   } catch (e) { box.textContent = e.message.startsWith('追問') ? e.message : '追問未完成，請重新整理確認狀態。'; }
 }

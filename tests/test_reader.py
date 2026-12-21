@@ -243,7 +243,7 @@ class RenderFormats(unittest.TestCase):
 async def act(reader, intent, **args):
     """Send the visible revision and target, as the browser would."""
     view = reader.state()
-    args.setdefault('revision', view['revision'])
+    args.setdefault('revision', view['budget_revision' if intent == 'budget' else 'revision'])
     if intent == 'next':
         args.setdefault('page', view['pending'])
     if intent == 'ask' and 'approval' not in args:
@@ -380,6 +380,36 @@ def chapter_response(req):
 
 
 class Hierarchy(unittest.IsolatedAsyncioTestCase):
+    async def test_merge_keeps_only_original_visuals_from_nested_fallback_and_regular_child(self):
+        class Five(Sample):
+            count = 5
+
+        visuals = [dict(page=p, location=f'圖 {p}', units='件', clarity='趨勢', reading='下降') for p in (1, 3, 5)]
+
+        def handle(req):
+            result = chapter_response(req)
+            pages = result['pages']
+            if pages in ([1, 2], [1, 2, 3, 4]):
+                return respond(req, {})  # Exhaust a child and then its parent.
+            if isinstance(pages[0], dict):
+                pages = [pages[0]['page']]
+            originals = [v for v in visuals if v['page'] in pages]
+            result['overview']['visuals'] = originals
+            if len(pages) == 5:
+                result['overview']['visuals'] += [dict(v, reading='上升') for v in originals]
+            return respond(req, result)
+
+        async with mocked(handle) as api:
+            reader = await ready(Five(), api, 'mock')
+            for _ in range(2):
+                n = (await read_pages(reader))['page_retry']
+                await act(reader, 'retry', page=n)
+                state = await act(reader, 'retry', page=n)
+                self.assertEqual(state['groups'][n]['overview']['fallback'], 'MODEL_FIELDS')
+            overview = (await read_pages(reader))['overview']
+            self.assertEqual(overview['visuals'], visuals)
+            self.assertEqual(overview['omitted'], 3)
+
     async def test_unmergeable_pairs_stop_locally_and_keep_both_groups(self):
         calls = []
         def handle(req):
@@ -388,12 +418,13 @@ class Hierarchy(unittest.IsolatedAsyncioTestCase):
         async with mocked(handle) as api:
             sample = Sample()
             sample.count = 2
-            reader = await ready(sample, api, 'mock', limit=2)
+            reader = await ready(sample, api, 'mock', limit=3)
             for _ in range(2):
                 view = await act(reader, 'next')
             self.assertEqual(view['pending'], -4)
             reader.MAX_BYTES = 1  # No pair can fit; forwarding one group would never reduce the frontier.
-            pending = reader.state()
+            pending = await act(reader, 'budget', limit=2)
+            self.assertEqual((pending['pending'], pending['next_action']), (-4, 'next'))
             self.assertFalse(pending['pending_billable'])
             self.assertTrue(pending['needs_allow'])  # Other billable actions still require confirmation.
             stopped = await act(reader, pending['next_action'], page=-4)
@@ -547,6 +578,11 @@ class Preflight(unittest.IsolatedAsyncioTestCase):
                     whole = await act(reader, 'next')
                     self.assertEqual((whole['estimate']['strategy'], whole['pending']), ('whole', 0))
                     self.assertEqual(whole['evidence'][1]['quotes'], ['x' * 90000])
+                    if limit == 2:
+                        adjusted = await act(reader, 'budget', limit=1)
+                        self.assertEqual((adjusted['pending'], adjusted['pending_billable'], adjusted['next_action']),
+                                         (0, False, 'next'))
+                        await act(reader, 'budget', limit=2)
                     if limit == 1:
                         self.assertFalse(whole['pending_billable'])
                         with self.assertRaises(ValueError):
@@ -643,7 +679,8 @@ class Preflight(unittest.IsolatedAsyncioTestCase):
         async with mocked(handle) as api:
             reader = Reader(Sample(), api, 'mock')
             start = reader.state()
-            self.assertEqual(start['limit'], 50)
+            self.assertEqual(start['limit'], 100)
+            self.assertFalse(start['unlimited'])
             checked = await reader.act('preflight', revision=start['revision'])
             for intent, args in [('next', dict(page=1, allow=True)), ('consent', dict(limit=False))]:
                 with self.assertRaises(ValueError):
@@ -985,6 +1022,77 @@ class Batches(unittest.IsolatedAsyncioTestCase):
 
 
 class Limits(unittest.IsolatedAsyncioTestCase):
+    async def test_unlimited_is_explicit_reversible_and_still_caps_each_page(self):
+        handle = Mock(side_effect=lambda req: reply('{'))
+        async with mocked(handle) as api:
+            reader = Reader(Sample(), api, 'mock')
+            await act(reader, 'preflight')
+            for intent, args in [('budget', dict(unlimited=True, confirm=True)),
+                                 ('consent', dict(limit=1, unlimited=True)),
+                                 ('consent', dict(limit=1, unlimited=1, confirm=True))]:
+                with self.assertRaises(ValueError):
+                    await act(reader, intent, **args)
+            view = await act(reader, 'consent', limit=1, unlimited=True, confirm=True)
+            self.assertTrue(view['unlimited'])
+            await act(reader, 'next')
+            view = await act(reader, 'retry', page=-2)
+            self.assertFalse(view['needs_allow'])
+            limited = await act(reader, 'budget', unlimited=False)
+            self.assertEqual((limited['used'], limited['limit'], limited['needs_allow']), (2, 1, True))
+            with self.assertRaises(ValueError):
+                await act(reader, 'retry', page=-2)
+            with self.assertRaises(ValueError):
+                await reader.act('budget', revision=view['budget_revision'], unlimited=True, confirm=True)
+            with self.assertRaises(ValueError):
+                await act(reader, 'budget', unlimited=True, confirm=1)
+            await act(reader, 'budget', unlimited=True, confirm=True)
+            view = await act(reader, 'retry', page=-2)
+            self.assertTrue(view['page_blocked'])
+            with self.assertRaises(ValueError):
+                await act(reader, 'retry', page=-2)
+            self.assertEqual(handle.call_count, 3)
+
+    async def test_live_budget_changes_while_preparing_lessons_do_not_spend_attempts(self):
+        started, release = asyncio.Event(), asyncio.Event()
+        results = iter([*sequential([evidence(1), evidence(2), evidence(3)]), paths([1, 2, 3]), lesson(1)])
+        async with mocked(lambda req: respond(req, next(results))) as api:
+            reader = await ready(Sample(), api, 'mock')
+            await read_pages(reader)
+            await act(reader, 'next')
+            async def delayed_images(*args):
+                started.set()
+                await release.wait()
+            with patch.object(reader, '_images', side_effect=delayed_images):
+                batch = asyncio.create_task(act(reader, 'batch', step=1))
+                await asyncio.wait_for(started.wait(), 5)
+                try:
+                    for value in (True, -1, None, 1.5, '10', 10001):
+                        with self.assertRaises(ValueError):
+                            await act(reader, 'budget', limit=value)
+                    await act(reader, 'budget', limit=5)
+                finally:
+                    release.set()
+                    view = await batch
+            self.assertEqual((view['used'], view['limit'], view['lesson_attempts'], view['lesson_errors']), (6, 5, {}, {}))
+            self.assertTrue(view['needs_allow'])
+            await act(reader, 'budget', limit=7)
+            view = await act(reader, 'batch', step=1)
+            self.assertEqual((view['used'], view['lesson_attempts']), (7, {1: 1}))
+
+    async def test_json_diagnostics_and_automatic_page_retry_budget(self):
+        replies = iter(['{"private-data":', '{} private-data', '{"private-data":"\\q"}'])
+        async with mocked(lambda req: reply(next(replies))) as api:
+            reader = await ready(Sample(), api, 'mock')
+            for count, reason in enumerate(('內容未結束', '結尾有多餘內容', '跳脫字元無效'), 1):
+                await act(reader, 'next' if count == 1 else 'retry', page=-2)
+                state = reader.state()
+                problem = state['errors'][-2]
+                self.assertEqual((problem['code'], state['used'], problem['retryable']), ('MODEL_JSON', count, count < 3))
+                self.assertEqual(state['page_retry'], -2 if count < 3 else None)
+                self.assertEqual(state['page_blocked'], count == 3)
+                self.assertIn(reason, problem['message'])
+                self.assertRegex(problem['message'], r'第 1 行第 \d+ 欄')
+                self.assertNotIn('private-data', str(state))
     async def test_safe_diagnostics_and_exact_fenced_evidence(self):
         valid = evidence(1)
         valid['mechanism'] = '較長的機制。' * 100
@@ -1726,6 +1834,61 @@ class Lessons(unittest.IsolatedAsyncioTestCase):
 
 
 class Questions(unittest.IsolatedAsyncioTestCase):
+    async def test_413_requires_new_preview_for_text_only_and_keeps_citation_checks(self):
+        calls = []
+        visual = dict(page=2, location='圖 1', units='件', clarity='趨勢', reading='上升')
+        replies = iter([*sequential([evidence(1), evidence(2)]), wire(2), None,
+                        wire(1), dict(wire(2), visuals=[visual]), wire(2), None])
+        def handle(req):
+            calls.append(req.content)
+            result = next(replies)
+            return httpx.Response(413, text='private') if result is None else respond(req, result)
+        doc = Sample()
+        doc.count = 2
+        async with mocked(handle) as api:
+            reader = await ready(doc, api, 'mock', limit=5)
+            await read_pages(reader)
+            await act(reader, 'ask', page=2, question='先前問答')
+            args = dict(page=2, question='實驗如何切分？')
+            failed = await act(reader, 'ask', **args)
+            self.assertEqual((len(calls), failed['used'], failed['error']['code']), (5, 5, 'HTTP_413'))
+            self.assertIn('精簡文字', failed['error']['action'])
+            self.assertNotIn('private', str(failed))
+            normal = await act(reader, 'preview', **args)
+            self.assertTrue(normal['history'])
+            args['text_only'] = True
+            plan = await act(reader, 'preview', **args)
+            self.assertEqual((plan['pages'], plan['history'], plan['text_only']), ([2], [], True))
+            self.assertLess(plan['request_bytes'], normal['request_bytes'])
+            with self.assertRaises(ValueError):
+                await act(reader, 'ask', **args, approval=normal['approval'], allow=True)
+            with self.assertRaises(ValueError):
+                await act(reader, 'ask', **args)
+            with self.assertRaises(ValueError):
+                await act(reader, 'preview', **dict(args, text_only='true'))
+            both = await act(reader, 'preview', **dict(args, question='比較第1、2頁'))
+            self.assertEqual(both['pages'], [2, 1])
+            self.assertIn('error', await act(reader, 'preview', **dict(args, question='比較第2、3頁')))
+            reader.MAX_BYTES = plan['request_bytes'] - 1
+            self.assertEqual((await act(reader, 'preview', **args))['error']['code'], 'INPUT_CAPACITY')
+            reader.MAX_BYTES += 1
+            self.assertEqual(len(calls), 5)
+            for code in ('SOURCE_PAGE', 'SOURCE_PAGE'):
+                self.assertEqual((await act(reader, 'ask', **args, allow=True))['error']['code'], code)
+            self.assertEqual((await act(reader, 'ask', **args, allow=True))['answer'], answer(2))
+            again = await act(reader, 'ask', **args, allow=True)
+            self.assertEqual((len(calls), again['used'], again['error']['code']), (9, 9, 'HTTP_413'))
+            self.assertIn('服務', again['error']['action'])
+            for request in calls[5:]:
+                messages = json.loads(request)['messages']
+                self.assertIn('沒有圖片', messages[0]['content'])
+                content, = messages[1]['content']
+                context = json.loads(content['text'])
+                self.assertNotIn('先前問答', str(context))
+                source, = context['sources']
+                self.assertEqual(set(source), {'page', 'fragments'})
+                self.assertEqual((source['page'], ''.join(source['fragments'].values())), (2, TEXT[1]))
+
     async def test_legacy_quote_must_include_per_mille(self):
         class Rates(Sample):
             count = 1
@@ -1883,6 +2046,33 @@ class Questions(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual((await act(reader, 'ask', **follow))['answer'], both)
                     # The named question has aged out; its most recent checked comparison remains.
                     self.assertIsNone((await act(reader, 'ask', **follow))['answer'])
+
+    async def test_page_reference_next_to_chinese_but_not_inside_p2p(self):
+        replies = iter([*sequential([evidence(1), evidence(2), evidence(3)]), *[wire(1)] * 4])
+        async with mocked(lambda req: respond(req, next(replies))) as client:
+            reader = await ready(Sample(), client, 'mock')
+            await read_pages(reader)
+            for text_only in (False, True):
+                for question, pages, expected in (('P2P 是什麼？', [1], answer(1)), ('請看p.2的結果？', [1, 2], None)):
+                    with self.subTest(question=question, text_only=text_only):
+                        query = dict(page=1, question=question, text_only=text_only)
+                        preview = await act(reader, 'preview', **query)
+                        if text_only:
+                            self.assertEqual(preview['pages'], pages)
+                        result = await act(reader, 'ask', approval=preview['approval'], **query)
+                        self.assertEqual(result['answer'], expected)
+    async def test_other_requires_a_citation_from_the_single_named_page(self):
+        replies = iter([*sequential([evidence(1), evidence(2)]), *[wire(1), wire(), wire(2)] * 2])
+        doc = Sample()
+        doc.count = 2
+        async with mocked(lambda req: respond(req, next(replies))) as client:
+            reader = await ready(doc, client, 'mock')
+            await read_pages(reader)
+            for text_only in (False, True):
+                query = dict(page=1, question='第 2 頁的結果？', text_only=text_only)
+                for expected in (None, None, answer(2)):
+                    self.assertEqual((await act(reader, 'ask', **query))['answer'], expected)
+            self.assertEqual(len((await act(reader, 'preview', page=1, question='？'))['history']), 2)
 
     async def test_repeated_ordinals_with_one_page_suffix_require_both_named_pages(self):
         doc = Sample()
@@ -2105,7 +2295,8 @@ class Questions(unittest.IsolatedAsyncioTestCase):
             if 'fragments' in context:
                 return respond(req, [evidence(1)])
             sent.append(context)
-            return reply(json.dumps(dict(wire(), citations=[dict(page=9, quote='RareMarker was not in the notes.')])))
+            return reply(json.dumps(dict(wire(), citations=[dict(page=9, quote='RareMarker was not in the notes.'),
+                                                           dict(page=8, quote=citation(1)['quote'])])))
 
         async with mocked(handle) as client:
             reader = await ready(LongPaper(), client, 'mock')
@@ -2114,7 +2305,7 @@ class Questions(unittest.IsolatedAsyncioTestCase):
             sources = {s['page']: ''.join(s['fragments'].values()) for s in sent[0]['sources']}
             self.assertLessEqual(len(sources), 6)
             self.assertTrue({1, 8, 9} <= sources.keys())
-            self.assertEqual(result['citations'][0]['page'], 9)
+            self.assertEqual([ref['page'] for ref in result['citations']], [9, 8])
 
     async def test_qa_rejects_unknown_ids_and_suppresses_unsupported_claims(self):
         requests = []
