@@ -127,7 +127,11 @@ async def service(client, model, *, cache_dir=None):
             finally:
                 if reader.purged:
                     reader = None
-                    await stack.aclose()
+                    try:
+                        await stack.aclose()
+                    except Exception:
+                        # Purge has already cleared the cache. Never report a failed purge or log PDF paths.
+                        logging.getLogger(__name__).warning('快取已清除，但文件暫存清理失敗。請檢查系統暫存目錄。')
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 15

@@ -1384,3 +1384,36 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn('evidence', late.text)
                 self.assertIsNone((await browser.post('/state')).json())
                 self.assertEqual((await browser.post('/next', json=dict(args, allow=True))).status_code, 400)
+
+    async def test_failed_charge_save_restores_records_before_purge(self):
+        async with mocked(self.handle) as api:
+            for mode in ('charge', 'next'):
+                with self.subTest(mode=mode):
+                    content = mode.encode()
+                    reader = await self.reopen(api, doc=Single(), content=content)
+                    await act(reader, 'consent', limit=5)
+                    original_save = reader.cache.save
+
+                    def fail_non_purge(work=None, result=None, *, purge=False):
+                        if not purge:
+                            raise OSError('disk full')
+                        return original_save(work, result, purge=purge)
+
+                    reader.cache.save = fail_non_purge
+                    if mode == 'charge':
+                        reader.attempts[-1] = 1
+                        with self.assertRaises(ValueError):
+                            reader._charge(False, -1)
+                        self.assertEqual(reader.cache.used, 0)
+                        self.assertTrue(reader.state()['cache_error'])
+                    else:
+                        view = await act(reader, 'next')
+                        self.assertTrue(view['cache_error'])
+                        self.assertEqual(view['used'], 0)
+                    self.assertEqual(reader.records, {})
+                    self.assertEqual(self.calls, [])
+                    await act(reader, 'purge', confirm=True)
+                    reopened = await self.reopen(api, doc=Single(), content=content)
+                    state = reopened.state()
+                    self.assertEqual((state['used'], state['pending'], state['errors'], reopened.records),
+                                     (0, -1, {}, {}))

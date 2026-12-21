@@ -414,6 +414,50 @@ class LocalUI(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(closed, [b'old'])
         self.assertEqual(closed, [b'old', b'next'])
 
+    async def test_cleanup_failure_does_not_reject_committed_purge(self):
+        from contextlib import closing
+        import sqlite3
+        from tests.test_reader import Sample
+
+        closed = []
+
+        @asynccontextmanager
+        async def open_doc(data):
+            doc = Sample()
+            doc.count = 1
+            try:
+                yield doc
+            finally:
+                closed.append(data)
+                raise PermissionError('private-path')
+
+        with tempfile.TemporaryDirectory() as tmp, patch('app.document', open_doc):
+            folder = Path(tmp)
+            async with (mocked(lambda req: respond(req, [evidence(1)])) as api,
+                        service(api, 'mock', cache_dir=folder) as link,
+                        httpx.AsyncClient(trust_env=False, timeout=30, base_url=link) as browser):
+                page = await browser.get('/')
+                token = re.search(r'<meta name="csrf-token" content="([\w-]{40,})">', page.text)[1]
+                browser.headers.update({'Origin': link.rstrip('/'), 'X-Reader': token})
+                uploaded = (await browser.post('/upload', content=b'paper')).json()
+                view = await self.consent(browser, uploaded)
+                done = (await browser.post('/next', json=dict(page=-1, revision=view['revision']))).json()
+                self.assertTrue(done['overview'])
+                db_path, = folder.glob('*.sqlite3')
+                with closing(sqlite3.connect(db_path)) as db:
+                    self.assertGreater(db.execute('SELECT COUNT(*) FROM results').fetchone()[0], 0)
+                with self.assertLogs('app', level='WARNING') as log:
+                    purged = await browser.post('/purge', json=dict(revision=done['revision'], confirm=True))
+                    self.assertEqual(purged.status_code, 200)
+                self.assertTrue(purged.json()['purged'])
+                self.assertNotIn('private-path', purged.text + str(log.output))
+                with closing(sqlite3.connect(db_path)) as db:
+                    self.assertEqual(db.execute('SELECT COUNT(*) FROM results').fetchone()[0], 0)
+                state = await browser.post('/state')
+                self.assertEqual(state.status_code, 200)
+                self.assertIsNone(state.json())
+        self.assertEqual(closed, [b'paper'])
+
     async def test_duplicate_failed_lesson_cannot_charge_again_without_explicit_retry(self):
         calls = []
         replies = iter([[evidence(1)], paths([1]), dict(lesson=dict(lesson(1)['lesson'], citations=['@bad'])), lesson(1)])

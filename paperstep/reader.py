@@ -356,8 +356,9 @@ class Reader:
         return max(prior, current + 1)
 
     def _record(self, n, *, lesson=False, sending=False):
-        if not self.cache or self.purged:
+        if not self.cache or self.purged or self.cache_error:
             return
+        prior = None if sending else {k: v.copy() for k, v in self.records.items()}
         count = (self.lesson_attempts if lesson else self.attempts)[n]
         error = (self.lesson_errors if lesson else self.errors).get(n)
         if sending:
@@ -377,8 +378,9 @@ class Reader:
                     self.records[key][1] = None
                 continue
             self.records[key] = [count, error if key.startswith('page:') else analysis_error]
-        if not sending:
-            self._save()
+        if not sending and not self._save():
+            self.records.clear()
+            self.records.update(prior)
 
     def _restore_record(self, n, lesson=False):
         attempts, errors = (self.lesson_attempts, self.lesson_errors) if lesson else (self.attempts, self.errors)
@@ -814,11 +816,15 @@ class Reader:
         if allow:
             self.limit = self.used + 1
         if self.cache:
+            saved_records = {k: v.copy() for k, v in self.records.items()} if n is not None else None
             if n is not None:
                 self._record(n, lesson=lesson, sending=True)
             self.cache.used = self.used + 1
             if not self._save():
                 self.cache.used = self.used
+                if saved_records is not None:
+                    self.records.clear()
+                    self.records.update(saved_records)
                 raise ValueError
         self.used += 1
 
