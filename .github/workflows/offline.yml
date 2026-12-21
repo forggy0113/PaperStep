@@ -1,0 +1,25 @@
+name: Offline tests
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.11.11'
+          enable-cache: false
+      - run: uv sync --locked --python 3.12.13
+      - run: UV_TOOL_BIN_DIR="$USERPROFILE/.local/bin" uv tool install --python 3.12.13 pdf-mcp==3.4.0
+      - run: uv lock --offline --check
+      - run: node --check static/ui.js
+      - run: bash test_offline.sh
